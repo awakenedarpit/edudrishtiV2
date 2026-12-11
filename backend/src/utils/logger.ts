@@ -1,5 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { env } from '../config/env';
+
+declare global {
+  namespace Express {
+    interface Request {
+      apiGatewayRequestId?: string;
+      requestId?: string;
+    }
+  }
+}
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'SECURITY';
 
@@ -135,6 +145,28 @@ export function getRequestIp(req: Request): string {
   return req.ip || req.socket?.remoteAddress || '127.0.0.1';
 }
 
+function firstHeaderValue(val: string | string[] | undefined): string | undefined {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed || undefined;
+  }
+  if (Array.isArray(val) && val.length > 0) {
+    const trimmed = String(val[0]).trim();
+    return trimmed || undefined;
+  }
+  return undefined;
+}
+
+export function resolveRequestId(req: Request): string {
+  return (
+    req.requestId ||
+    firstHeaderValue(req.headers['x-request-id']) ||
+    firstHeaderValue(req.headers['x-amzn-trace-id']) ||
+    req.apiGatewayRequestId ||
+    randomUUID()
+  );
+}
+
 export function requestLoggerMiddleware(
   req: Request,
   res: Response,
@@ -142,6 +174,8 @@ export function requestLoggerMiddleware(
 ): void {
   const start = Date.now();
   const path = req.originalUrl ? req.originalUrl.split('?')[0] : req.path;
+  const requestId = resolveRequestId(req);
+  req.requestId = requestId;
 
   res.on('finish', () => {
     const durationMs = Date.now() - start;
@@ -150,6 +184,7 @@ export function requestLoggerMiddleware(
       statusCode >= 500 ? 'ERROR' : statusCode >= 400 ? 'WARN' : 'INFO';
 
     const context: LogContext = {
+      requestId,
       method: req.method,
       path,
       statusCode,

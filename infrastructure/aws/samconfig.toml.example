@@ -1,0 +1,73 @@
+# ==============================================================================
+# EduDrishti Phase 2 AWS SAM Configuration Example
+# Copy to infrastructure/aws/samconfig.toml before running `sam build` / `sam deploy`.
+# NEVER commit real DATABASE_URL credentials, tokens, or AWS account IDs to git.
+#
+# Build prerequisite:
+#   cd backend && npm ci --include=dev && npm run build
+#   cd ../infrastructure/aws && sam build --template-file template.yaml
+# ==============================================================================
+
+version = 0.1
+
+[default.global.parameters]
+stack_name = "edudrishti-dev"
+region = "us-east-1"
+
+[default.build.parameters]
+template_file = "template.yaml"
+cached = true
+parallel = true
+
+[default.validate.parameters]
+template_file = "template.yaml"
+lint = true
+
+[default.deploy.parameters]
+template_file = "template.yaml"
+resolve_s3 = true
+s3_prefix = "edudrishti-sam-artifacts"
+region = "us-east-1"
+capabilities = "CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+fail_on_empty_changeset = false
+
+[development.deploy.parameters]
+stack_name = "edudrishti-dev"
+region = "us-east-1"
+resolve_s3 = true
+s3_prefix = "edudrishti-dev"
+capabilities = "CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+parameter_overrides = [
+  "AppEnv=development",
+  "CognitoRegion=us-east-1",
+  "CognitoUserPoolId=us-east-1_blt6qzv6M",
+  "CognitoClientId=4cef2pvemeh3a2i8dfcibadum9",
+  "DocumentsBucketName=edudrishti-dev-documents",
+  "AllowedOrigins=http://localhost:5173,http://localhost:4173",
+  "CustomDomainName=",
+  "AcmCertificateArn=",
+  "CognitoProvisioningEnabled=true",
+  "DatabaseUrl=REPLACE_WITH_POOLED_POSTGRES_URI"
+]
+
+[production.deploy.parameters]
+stack_name = "edudrishti-prod"
+region = "us-east-1"
+resolve_s3 = true
+s3_prefix = "edudrishti-prod"
+capabilities = "CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+parameter_overrides = [
+  "AppEnv=production",
+  "CognitoRegion=us-east-1",
+  "CognitoUserPoolId=us-east-1_blt6qzv6M",
+  "CognitoClientId=4cef2pvemeh3a2i8dfcibadum9",
+  "DocumentsBucketName=edudrishti-prod-documents",
+  "AllowedOrigins=https://app.edudrishti.example.com",
+  "CustomDomainName=",
+  "AcmCertificateArn=",
+  "CognitoProvisioningEnabled=true",
+  "DatabaseUrl=REPLACE_WITH_POOLED_POSTGRES_URI"
+]

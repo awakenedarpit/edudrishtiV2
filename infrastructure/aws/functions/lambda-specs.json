@@ -1,0 +1,185 @@
+{
+  "schemaVersion": "1.0.0",
+  "phase": "phase-2",
+  "runtime": "nodejs22.x",
+  "architecture": "arm64",
+  "codeUri": "../../backend",
+  "defaultMemorySizeMb": 512,
+  "defaultTimeoutSeconds": 29,
+  "apiGateway": {
+    "type": "AWS::Serverless::HttpApi",
+    "stage": "$default",
+    "authorizer": {
+      "name": "CognitoJwtAuthorizer",
+      "identitySource": "$request.header.Authorization",
+      "issuerTemplate": "https://cognito-idp.${CognitoRegion}.amazonaws.com/${CognitoUserPoolId}",
+      "defaultUserPoolId": "us-east-1_blt6qzv6M",
+      "defaultClientId": "4cef2pvemeh3a2i8dfcibadum9"
+    },
+    "cors": {
+      "allowMethods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      "allowHeaders": ["Authorization", "Content-Type"]
+    }
+  },
+  "environmentContract": {
+    "lambdaReservedRuntimeProvided": [
+      "AWS_REGION",
+      "AWS_LAMBDA_FUNCTION_NAME"
+    ],
+    "shared": {
+      "APP_ENV": {
+        "required": true,
+        "allowedValues": ["development", "staging", "production"]
+      },
+      "NODE_ENV": {
+        "required": true,
+        "allowedValues": ["development", "production"],
+        "notes": "Mapped to 'development' for AppEnv=development and 'production' for staging/production."
+      },
+      "DATABASE_URL": {
+        "required": true,
+        "sensitive": true,
+        "notes": "Pooled PostgreSQL connection URI passed via NoEcho CloudFormation parameter."
+      },
+      "DB_POOL_MAX": {
+        "required": false,
+        "default": "2",
+        "notes": "Per-container pg.Pool max connections in Lambda."
+      },
+      "COGNITO_REGION": {
+        "required": true,
+        "default": "us-east-1"
+      },
+      "COGNITO_USER_POOL_ID": {
+        "required": true,
+        "default": "us-east-1_blt6qzv6M"
+      },
+      "COGNITO_CLIENT_ID": {
+        "required": true,
+        "default": "4cef2pvemeh3a2i8dfcibadum9"
+      },
+      "ALLOWED_ORIGINS": {
+        "required": true,
+        "notes": "Comma-separated CORS origins synchronized with API Gateway CorsConfiguration."
+      },
+      "FRONTEND_ORIGIN": {
+        "required": true,
+        "notes": "Primary CloudFront or custom domain HTTPS origin."
+      }
+    },
+    "functionSpecific": {
+      "AuthIdentityFunction": {
+        "COGNITO_PROVISIONING_ENABLED": {
+          "required": true,
+          "default": "true"
+        }
+      },
+      "AcademicsVaultFunction": {
+        "AWS_S3_BUCKET": {
+          "required": true,
+          "notes": "Existing private S3 documents vault bucket name from DocumentsBucketName parameter."
+        }
+      }
+    }
+  },
+  "functions": [
+    {
+      "logicalId": "AuthIdentityFunction",
+      "blueprintName": "auth-identity-fn",
+      "functionNamePattern": "edudrishti-${AppEnv}-auth-identity",
+      "handler": "dist/src/lambda/authIdentityHandler.handler",
+      "runtime": "nodejs22.x",
+      "memorySizeMb": 512,
+      "timeoutSeconds": 29,
+      "logGroup": "/aws/lambda/edudrishti-${AppEnv}-auth-identity",
+      "iamPolicyFile": "infrastructure/aws/policies/auth-identity-iam.json",
+      "openRoutes": [
+        { "method": "GET", "path": "/health" },
+        { "method": "GET", "path": "/api/v1/health" },
+        { "method": "POST", "path": "/api/v1/register" },
+        { "method": "POST", "path": "/api/v1/signup" },
+        { "method": "POST", "path": "/api/v1/auth/local-login" },
+        { "method": "POST", "path": "/api/v1/auth/complete-new-password" },
+        { "method": "POST", "path": "/api/v1/auth/register" },
+        { "method": "POST", "path": "/api/v1/auth/signup" }
+      ],
+      "authorizedRoutes": [
+        { "method": "ANY", "path": "/api/v1/auth/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/users/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/admin/{proxy+}" }
+      ]
+    },
+    {
+      "logicalId": "AcademicsVaultFunction",
+      "blueprintName": "academics-vault-fn",
+      "functionNamePattern": "edudrishti-${AppEnv}-academics-vault",
+      "handler": "dist/src/lambda/academicsVaultHandler.handler",
+      "runtime": "nodejs22.x",
+      "memorySizeMb": 512,
+      "timeoutSeconds": 29,
+      "logGroup": "/aws/lambda/edudrishti-${AppEnv}-academics-vault",
+      "iamPolicyFile": "infrastructure/aws/policies/academics-vault-iam.json",
+      "openRoutes": [],
+      "authorizedRoutes": [
+        { "method": "ANY", "path": "/api/v1/academics/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/subjects" },
+        { "method": "ANY", "path": "/api/v1/subjects/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/pyqs" },
+        { "method": "ANY", "path": "/api/v1/pyqs/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/resources" },
+        { "method": "ANY", "path": "/api/v1/resources/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/notes-pool" },
+        { "method": "ANY", "path": "/api/v1/notes-pool/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/files" },
+        { "method": "ANY", "path": "/api/v1/files/{proxy+}" }
+      ]
+    },
+    {
+      "logicalId": "GroupsCollabFunction",
+      "blueprintName": "groups-collab-fn",
+      "functionNamePattern": "edudrishti-${AppEnv}-groups-collab",
+      "handler": "dist/src/lambda/groupsCollabHandler.handler",
+      "runtime": "nodejs22.x",
+      "memorySizeMb": 512,
+      "timeoutSeconds": 29,
+      "logGroup": "/aws/lambda/edudrishti-${AppEnv}-groups-collab",
+      "iamPolicyFile": "infrastructure/aws/policies/groups-collab-iam.json",
+      "openRoutes": [],
+      "authorizedRoutes": [
+        { "method": "ANY", "path": "/api/v1/groups" },
+        { "method": "ANY", "path": "/api/v1/groups/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/study-groups" },
+        { "method": "ANY", "path": "/api/v1/study-groups/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/dashboard/{proxy+}" }
+      ]
+    },
+    {
+      "logicalId": "PeerMatchingApiFunction",
+      "blueprintName": "peer-matching-api-fn",
+      "functionNamePattern": "edudrishti-${AppEnv}-peer-matching-api",
+      "handler": "dist/src/lambda/peerMatchingApiHandler.handler",
+      "runtime": "nodejs22.x",
+      "memorySizeMb": 512,
+      "timeoutSeconds": 29,
+      "logGroup": "/aws/lambda/edudrishti-${AppEnv}-peer-matching-api",
+      "iamPolicyFile": "infrastructure/aws/policies/peer-matching-api-iam.json",
+      "openRoutes": [],
+      "authorizedRoutes": [
+        { "method": "ANY", "path": "/api/v1/learning-opportunities" },
+        { "method": "ANY", "path": "/api/v1/learning-opportunities/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/peer/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/notifications" },
+        { "method": "ANY", "path": "/api/v1/notifications/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/tutors" },
+        { "method": "ANY", "path": "/api/v1/tutors/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/matching/{proxy+}" }
+      ]
+    }
+  ],
+  "phase3Deferred": [
+    "Aurora PostgreSQL Serverless v2 + RDS Proxy + Secrets Manager rotation",
+    "EventBridge (edudrishti-bus) + SQS (edudrishti-matching-queue/dlq) + peer-matching-worker-fn",
+    "EventBridge Scheduler + maintenance-expiry-fn",
+    "SNS/SES email dispatch"
+  ]
+}

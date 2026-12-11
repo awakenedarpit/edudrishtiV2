@@ -95,6 +95,8 @@ import type {
 } from '../types';
 import {
   getActiveAuthToken,
+  getStoredSession,
+  refreshSession as refreshCognitoSession,
   saveLocalAuthToken,
 } from './cognitoAuth';
 
@@ -2176,6 +2178,147 @@ function buildQuery(params?: Record<string, string | number | boolean | undefine
   return qs ? `?${qs}` : '';
 }
 
+const COGNITO_SESSION_STORAGE_KEY = 'edudrishti_cognito_session';
+
+export type UnauthorizedHandler = (error: ApiClientError) => void;
+export type ForbiddenHandler = (error: ApiClientError) => void;
+export type TokenRefreshHandler = () => Promise<string | null>;
+
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+let forbiddenHandler: ForbiddenHandler | null = null;
+let tokenRefreshHandler: TokenRefreshHandler | null = null;
+let inFlightTokenRefresh: Promise<string | null> | null = null;
+
+/**
+ * Registers a callback invoked when an authenticated request fails with HTTP 401
+ * after any silent token refresh attempt is unavailable or fails.
+ */
+export function registerUnauthorizedHandler(
+  handler: UnauthorizedHandler | null
+): () => void {
+  unauthorizedHandler = handler;
+  return () => {
+    if (unauthorizedHandler === handler) {
+      unauthorizedHandler = null;
+    }
+  };
+}
+
+/**
+ * Registers a callback invoked when an authenticated request fails with HTTP 403.
+ */
+export function registerForbiddenHandler(
+  handler: ForbiddenHandler | null
+): () => void {
+  forbiddenHandler = handler;
+  return () => {
+    if (forbiddenHandler === handler) {
+      forbiddenHandler = null;
+    }
+  };
+}
+
+/**
+ * Registers a silent token refresh handler used once before failing a 401 request.
+ */
+export function setTokenRefreshHandler(
+  handler: TokenRefreshHandler | null
+): () => void {
+  tokenRefreshHandler = handler;
+  return () => {
+    if (tokenRefreshHandler === handler) {
+      tokenRefreshHandler = null;
+    }
+  };
+}
+
+interface RefreshCandidate {
+  refreshToken: string;
+  username: string;
+  rememberSession: boolean;
+}
+
+function getCognitoRefreshCandidate(): RefreshCandidate | null {
+  const activeSession = getStoredSession();
+  if (activeSession?.refreshToken && activeSession.username) {
+    return {
+      refreshToken: activeSession.refreshToken,
+      username: activeSession.username,
+      rememberSession: activeSession.rememberSession,
+    };
+  }
+
+  if (typeof window === 'undefined') {
+    return null;
+  }
+
+  try {
+    const raw =
+      window.sessionStorage.getItem(COGNITO_SESSION_STORAGE_KEY) ??
+      window.localStorage.getItem(COGNITO_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RefreshCandidate>;
+    if (
+      typeof parsed?.refreshToken === 'string' &&
+      parsed.refreshToken.trim() &&
+      typeof parsed?.username === 'string' &&
+      parsed.username.trim()
+    ) {
+      return {
+        refreshToken: parsed.refreshToken,
+        username: parsed.username,
+        rememberSession: Boolean(parsed.rememberSession),
+      };
+    }
+  } catch {
+    // Ignore storage read/parse errors
+  }
+
+  return null;
+}
+
+export function hasStoredCognitoRefreshToken(): boolean {
+  return getCognitoRefreshCandidate() !== null;
+}
+
+export async function refreshStoredCognitoSession(): Promise<string | null> {
+  const candidate = getCognitoRefreshCandidate();
+  if (!candidate) {
+    return null;
+  }
+  try {
+    const refreshed = await refreshCognitoSession(
+      candidate.refreshToken,
+      candidate.username,
+      candidate.rememberSession
+    );
+    return refreshed.idToken || null;
+  } catch {
+    return null;
+  }
+}
+
+async function attemptSilentTokenRefresh(): Promise<string | null> {
+  if (inFlightTokenRefresh) {
+    return inFlightTokenRefresh;
+  }
+
+  inFlightTokenRefresh = (async () => {
+    try {
+      if (tokenRefreshHandler) {
+        return await tokenRefreshHandler();
+      }
+      return await refreshStoredCognitoSession();
+    } catch {
+      return null;
+    } finally {
+      inFlightTokenRefresh = null;
+    }
+  })();
+
+  return inFlightTokenRefresh;
+}
+
 async function request<T>(
   path: string,
   options: {
@@ -2183,6 +2326,9 @@ async function request<T>(
     body?: unknown;
     idToken?: string;
     skipAuth?: boolean;
+    suppressUnauthorizedHandler?: boolean;
+    suppressForbiddenHandler?: boolean;
+    _retriedAfterRefresh?: boolean;
   } = {}
 ): Promise<T> {
   const status = getAwsIntegrationStatus();
@@ -2195,13 +2341,25 @@ async function request<T>(
     );
   }
 
-  const token = options.skipAuth ? undefined : options.idToken ?? getActiveAuthToken();
+  let token = options.skipAuth ? undefined : options.idToken ?? getActiveAuthToken();
   if (!options.skipAuth && !token) {
-    throw new ApiClientError(
-      'Authentication required. Please sign in again.',
-      401,
-      'UNAUTHENTICATED'
-    );
+    if (!options.idToken && !options._retriedAfterRefresh) {
+      const refreshedToken = await attemptSilentTokenRefresh();
+      if (refreshedToken) {
+        token = refreshedToken;
+      }
+    }
+    if (!token) {
+      const unauthError = new ApiClientError(
+        'Authentication required. Please sign in again.',
+        401,
+        'UNAUTHENTICATED'
+      );
+      if (!options.suppressUnauthorizedHandler) {
+        unauthorizedHandler?.(unauthError);
+      }
+      throw unauthError;
+    }
   }
 
   const headers: Record<string, string> = {};
@@ -2251,7 +2409,7 @@ async function request<T>(
       (typeof errBody.error === 'string' && errBody.error !== code ? errBody.error : '') ||
       (typeof parsed === 'string' && parsed) ||
       `Request failed with status ${response.status}`;
-    throw new ApiClientError(
+    const apiError = new ApiClientError(
       message,
       response.status,
       code,
@@ -2259,6 +2417,30 @@ async function request<T>(
       errBody.requiredPortal ?? detailObj.requiredPortal,
       errBody.actualRole ?? detailObj.actualRole
     );
+
+    if (!options.skipAuth && response.status === 401) {
+      if (!options._retriedAfterRefresh) {
+        const refreshedToken = await attemptSilentTokenRefresh();
+        if (refreshedToken) {
+          return request<T>(path, {
+            ...options,
+            idToken: refreshedToken,
+            _retriedAfterRefresh: true,
+          });
+        }
+      }
+      if (!options.suppressUnauthorizedHandler) {
+        unauthorizedHandler?.(apiError);
+      }
+    } else if (
+      !options.skipAuth &&
+      response.status === 403 &&
+      !options.suppressForbiddenHandler
+    ) {
+      forbiddenHandler?.(apiError);
+    }
+
+    throw apiError;
   }
 
   if (isSuccessEnvelope<T>(parsed)) {
@@ -2601,6 +2783,8 @@ export const apiClient = {
       await request<unknown>('/auth/logout', {
         method: 'POST',
         idToken: token,
+        suppressUnauthorizedHandler: true,
+        suppressForbiddenHandler: true,
       });
     } catch {
       // Best-effort token revocation on sign-out

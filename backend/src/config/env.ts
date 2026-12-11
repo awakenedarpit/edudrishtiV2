@@ -58,6 +58,8 @@ loadEnvFile();
 const rawEnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  APP_ENV: z.enum(['development', 'staging', 'production']).optional(),
+  DB_POOL_MAX: z.coerce.number().int().min(1).max(100).optional(),
   DATABASE_URL: z.string().trim().default(''),
   DATABASE_URL_UNPOOLED: z.string().trim().default(''),
   AWS_REGION: z.string().trim().min(1).default('us-east-1'),
@@ -75,6 +77,8 @@ const rawEnvSchema = z.object({
 const parsed = rawEnvSchema.safeParse({
   PORT: process.env.PORT ?? 4000,
   NODE_ENV: process.env.NODE_ENV || 'development',
+  APP_ENV: process.env.APP_ENV?.trim() || undefined,
+  DB_POOL_MAX: process.env.DB_POOL_MAX?.trim() || undefined,
   DATABASE_URL: process.env.DATABASE_URL ?? '',
   DATABASE_URL_UNPOOLED:
     process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '',
@@ -139,9 +143,15 @@ const parsedAllowedOrigins = Array.from(
 const resolvedLocalJwtSecret =
   raw.LOCAL_JWT_SECRET || randomBytes(32).toString('hex');
 
+const resolvedAppEnv: 'development' | 'staging' | 'production' =
+  raw.APP_ENV ?? (raw.NODE_ENV === 'production' ? 'production' : 'development');
+
 export interface EnvConfig {
   PORT: number;
   NODE_ENV: 'development' | 'test' | 'production';
+  APP_ENV: 'development' | 'staging' | 'production';
+  DB_POOL_MAX?: number;
+  IS_LAMBDA: boolean;
   DATABASE_URL: string;
   DATABASE_URL_UNPOOLED: string;
   AWS_REGION: string;
@@ -159,6 +169,9 @@ export interface EnvConfig {
 export const env: EnvConfig = {
   PORT: raw.PORT,
   NODE_ENV: raw.NODE_ENV,
+  APP_ENV: resolvedAppEnv,
+  DB_POOL_MAX: raw.DB_POOL_MAX,
+  IS_LAMBDA: Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME),
   DATABASE_URL: raw.DATABASE_URL,
   DATABASE_URL_UNPOOLED: raw.DATABASE_URL_UNPOOLED || raw.DATABASE_URL,
   AWS_REGION: raw.AWS_REGION,
@@ -176,6 +189,9 @@ export const env: EnvConfig = {
 export const {
   PORT,
   NODE_ENV,
+  APP_ENV,
+  DB_POOL_MAX,
+  IS_LAMBDA,
   DATABASE_URL,
   DATABASE_URL_UNPOOLED,
   AWS_REGION,

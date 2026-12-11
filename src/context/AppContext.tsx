@@ -43,7 +43,12 @@ import {
   ApiClientError,
   apiClient,
   computeFileSha256,
+  hasStoredCognitoRefreshToken,
+  refreshStoredCognitoSession,
+  registerForbiddenHandler,
+  registerUnauthorizedHandler,
   resolveUploadContentType,
+  setTokenRefreshHandler,
   uploadFileToPresignedUrl,
 } from '../services/apiClient';
 import * as cognitoAuth from '../services/cognitoAuth';
@@ -667,6 +672,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const groupJoinRequestsRef = useRef(groupJoinRequests);
   const studentsRef = useRef(students);
   const currentUserRef = useRef(currentUser);
+  const selectedPortalRef = useRef(selectedPortal);
+  const isAuthenticatedRef = useRef(isAuthenticated);
+  const isHydratingWorkspaceRef = useRef<boolean>(false);
+  const sessionExpiredHandledRef = useRef<boolean>(false);
   const sandboxNotificationsRef = useRef<NotificationItem[]>(
     isSandboxMode ? MOCK_NOTIFICATIONS : []
   );
@@ -683,6 +692,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     groupJoinRequestsRef.current = groupJoinRequests;
     studentsRef.current = students;
     currentUserRef.current = currentUser;
+    selectedPortalRef.current = selectedPortal;
+    isAuthenticatedRef.current = isAuthenticated;
     unreadNotificationCountRef.current = unreadNotificationCount;
   }, [
     groups,
@@ -690,6 +701,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     groupJoinRequests,
     students,
     currentUser,
+    selectedPortal,
+    isAuthenticated,
     unreadNotificationCount,
   ]);
 
@@ -720,7 +733,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const addToast = useCallback(
     (message: string, type: ToastType = 'info') => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev, { id, message, type }]);
+      setToasts((prev) => {
+        if (
+          type === 'error' &&
+          prev.some((t) => t.type === 'error' && t.message === message)
+        ) {
+          return prev;
+        }
+        return [...prev, { id, message, type }];
+      });
       window.setTimeout(() => {
         dismissToast(id);
       }, 4500);
@@ -803,144 +824,149 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // Hydrate workspace from /api/v1 backend when configured
   const hydrateAwsWorkspace = useCallback(
     async (user: AuthUser, idToken?: string) => {
-      const isAdminUser = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN';
-      const [
-        academicYearList,
-        branchList,
-        semesterList,
-        subjectList,
-        pyqList,
-        resourceList,
-        notesPoolList,
-        groupList,
-        joinedGroupList,
-        tutorData,
-      ] = await Promise.all([
-        apiClient.listAcademicYears(idToken).catch(() => []),
-        apiClient.listBranches(idToken),
-        apiClient.listSemesters(idToken),
-        apiClient.listSubjects(undefined, idToken),
-        apiClient.listPyqs(undefined, idToken),
-        apiClient.listResources(undefined, idToken),
-        apiClient.listNotesPool(undefined, idToken).catch(() => []),
-        apiClient.listGroups(undefined, idToken),
-        apiClient.listJoinedGroups(idToken).catch(() => null),
-        apiClient.listTutors(idToken),
-      ]);
+      isHydratingWorkspaceRef.current = true;
+      try {
+        const isAdminUser = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN';
+        const [
+          academicYearList,
+          branchList,
+          semesterList,
+          subjectList,
+          pyqList,
+          resourceList,
+          notesPoolList,
+          groupList,
+          joinedGroupList,
+          tutorData,
+        ] = await Promise.all([
+          apiClient.listAcademicYears(idToken).catch(() => []),
+          apiClient.listBranches(idToken),
+          apiClient.listSemesters(idToken),
+          apiClient.listSubjects(undefined, idToken),
+          apiClient.listPyqs(undefined, idToken),
+          apiClient.listResources(undefined, idToken),
+          apiClient.listNotesPool(undefined, idToken).catch(() => []),
+          apiClient.listGroups(undefined, idToken),
+          apiClient.listJoinedGroups(idToken).catch(() => null),
+          apiClient.listTutors(idToken),
+        ]);
 
-      setAcademicYears(academicYearList);
-      setBranches(branchList);
-      setSemesters(semesterList);
-      setSubjects(subjectList);
-      setPyqs(pyqList);
-      setResources(resourceList);
-      setNotesPool(notesPoolList);
-      setGroups(groupList);
-      const joinedIds = new Set<string>(
-        groupList
-          .filter((g) => g.isMember || g.memberIds.includes(user.id))
-          .map((g) => g.id)
-      );
-      if (joinedGroupList) {
-        joinedGroupList.forEach((g) => joinedIds.add(g.id));
-      }
-      setJoinedGroupIds(Array.from(joinedIds));
-      setTutors(tutorData.tutors);
-      const myTutor = tutorData.tutors.find((t) => t.studentId === user.id);
-      if (myTutor) {
-        user.tutorProfile = myTutor;
-        user.isTutor = myTutor.isAvailable;
-      }
-      if (tutorData.requests) {
-        setTutoringRequests(tutorData.requests);
-      } else {
-        try {
-          const reqs = await apiClient.listTutoringRequests(idToken);
-          setTutoringRequests(reqs);
-        } catch {
-          setTutoringRequests([]);
+        setAcademicYears(academicYearList);
+        setBranches(branchList);
+        setSemesters(semesterList);
+        setSubjects(subjectList);
+        setPyqs(pyqList);
+        setResources(resourceList);
+        setNotesPool(notesPoolList);
+        setGroups(groupList);
+        const joinedIds = new Set<string>(
+          groupList
+            .filter((g) => g.isMember || g.memberIds.includes(user.id))
+            .map((g) => g.id)
+        );
+        if (joinedGroupList) {
+          joinedGroupList.forEach((g) => joinedIds.add(g.id));
         }
-      }
-
-      apiClient
-        .listNotifications({ page: 1, limit: 20, isRead: 'all' }, idToken)
-        .then((res) => {
-          setNotifications(res.items);
-          setNotificationPagination(res.pagination);
-          setUnreadNotificationCount(res.unreadCount);
-          setNotificationsError(null);
-        })
-        .catch(() => {
-          setNotifications([]);
-          setNotificationPagination({
-            page: 1,
-            limit: 20,
-            total: 0,
-            totalPages: 1,
-          });
-          setUnreadNotificationCount(0);
-        });
-
-      if (!isAdminUser) {
-        apiClient
-          .listMatchingRecommendations(idToken)
-          .then((list) => setMatches(list))
-          .catch(() => setMatches([]));
-      }
-
-      if (isAdminUser) {
-        const adminTasks: Promise<void>[] = [];
-        const ignoreForbidden = (err: unknown) => {
-          if (err instanceof ApiClientError && err.status === 403) {
-            return;
+        setJoinedGroupIds(Array.from(joinedIds));
+        setTutors(tutorData.tutors);
+        const myTutor = tutorData.tutors.find((t) => t.studentId === user.id);
+        if (myTutor) {
+          user.tutorProfile = myTutor;
+          user.isTutor = myTutor.isAvailable;
+        }
+        if (tutorData.requests) {
+          setTutoringRequests(tutorData.requests);
+        } else {
+          try {
+            const reqs = await apiClient.listTutoringRequests(idToken);
+            setTutoringRequests(reqs);
+          } catch {
+            setTutoringRequests([]);
           }
-          throw err;
-        };
-
-        if (
-          user.role === 'SUPER_ADMIN' ||
-          user.permissions?.includes('manage_students')
-        ) {
-          adminTasks.push(
-            apiClient
-              .listStudents(undefined, idToken)
-              .then((list) => {
-                setStudentAccounts(list);
-                setStudents(list.map(studentAccountToPeerStudent));
-              })
-              .catch(ignoreForbidden)
-          );
-        } else {
-          setStudentAccounts([]);
-          setStudents([]);
         }
 
-        if (user.role === 'SUPER_ADMIN') {
-          adminTasks.push(
-            apiClient
-              .listAdmins(idToken)
-              .then((list) => setAdminAccounts(list))
-              .catch(ignoreForbidden)
-          );
-        } else {
-          setAdminAccounts([]);
+        apiClient
+          .listNotifications({ page: 1, limit: 20, isRead: 'all' }, idToken)
+          .then((res) => {
+            setNotifications(res.items);
+            setNotificationPagination(res.pagination);
+            setUnreadNotificationCount(res.unreadCount);
+            setNotificationsError(null);
+          })
+          .catch(() => {
+            setNotifications([]);
+            setNotificationPagination({
+              page: 1,
+              limit: 20,
+              total: 0,
+              totalPages: 1,
+            });
+            setUnreadNotificationCount(0);
+          });
+
+        if (!isAdminUser) {
+          apiClient
+            .listMatchingRecommendations(idToken)
+            .then((list) => setMatches(list))
+            .catch(() => setMatches([]));
         }
 
-        if (
-          user.role === 'SUPER_ADMIN' ||
-          user.permissions?.includes('view_audit_logs')
-        ) {
-          adminTasks.push(
-            apiClient
-              .listAuditLogs(idToken)
-              .then((list) => setAuditLogs(list))
-              .catch(ignoreForbidden)
-          );
-        } else {
-          setAuditLogs([]);
-        }
+        if (isAdminUser) {
+          const adminTasks: Promise<void>[] = [];
+          const ignoreForbidden = (err: unknown) => {
+            if (err instanceof ApiClientError && err.status === 403) {
+              return;
+            }
+            throw err;
+          };
 
-        await Promise.all(adminTasks);
+          if (
+            user.role === 'SUPER_ADMIN' ||
+            user.permissions?.includes('manage_students')
+          ) {
+            adminTasks.push(
+              apiClient
+                .listStudents(undefined, idToken)
+                .then((list) => {
+                  setStudentAccounts(list);
+                  setStudents(list.map(studentAccountToPeerStudent));
+                })
+                .catch(ignoreForbidden)
+            );
+          } else {
+            setStudentAccounts([]);
+            setStudents([]);
+          }
+
+          if (user.role === 'SUPER_ADMIN') {
+            adminTasks.push(
+              apiClient
+                .listAdmins(idToken)
+                .then((list) => setAdminAccounts(list))
+                .catch(ignoreForbidden)
+            );
+          } else {
+            setAdminAccounts([]);
+          }
+
+          if (
+            user.role === 'SUPER_ADMIN' ||
+            user.permissions?.includes('view_audit_logs')
+          ) {
+            adminTasks.push(
+              apiClient
+                .listAuditLogs(idToken)
+                .then((list) => setAuditLogs(list))
+                .catch(ignoreForbidden)
+            );
+          } else {
+            setAuditLogs([]);
+          }
+
+          await Promise.all(adminTasks);
+        }
+      } finally {
+        isHydratingWorkspaceRef.current = false;
       }
     },
     []
@@ -952,7 +978,142 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const oidcErrorMessage = oidcAuth.error?.message ?? null;
   const oidcEndSessionEndpoint = oidcAuth.settings?.metadata?.end_session_endpoint;
   const oidcSigninRedirect = oidcAuth.signinRedirect;
+  const oidcSigninSilent = oidcAuth.signinSilent;
   const oidcRemoveUser = oidcAuth.removeUser;
+
+  const oidcIsAuthenticatedRef = useRef(oidcIsAuthenticated);
+  const oidcSigninSilentRef = useRef(oidcSigninSilent);
+  const oidcRemoveUserRef = useRef(oidcRemoveUser);
+
+  useLayoutEffect(() => {
+    oidcIsAuthenticatedRef.current = oidcIsAuthenticated;
+    oidcSigninSilentRef.current = oidcSigninSilent;
+    oidcRemoveUserRef.current = oidcRemoveUser;
+  }, [oidcIsAuthenticated, oidcRemoveUser, oidcSigninSilent]);
+
+  const handleSessionExpired = useCallback(
+    (error?: ApiClientError) => {
+      if (isSandboxMode || sessionExpiredHandledRef.current) {
+        return;
+      }
+      sessionExpiredHandledRef.current = true;
+
+      const wasAuthenticated = isAuthenticatedRef.current;
+
+      cognitoAuth.clearSession();
+      writeSelectedPortalToStorage(null);
+      setSelectedPortal(null);
+      setSettledOidcToken(null);
+      setPendingChallenge(null);
+      setAccountDeactivatedMessage(null);
+      setPortalUnauthorized(null);
+      setIsAuthenticated(false);
+      setCurrentUser(EMPTY_AUTH_USER);
+
+      if (oidcIsAuthenticatedRef.current) {
+        void oidcRemoveUserRef.current().catch(() => {});
+      }
+
+      const rawMessage = error?.message?.trim() ?? '';
+      const message =
+        rawMessage &&
+        rawMessage !== 'HTTP_401' &&
+        !rawMessage.startsWith('Request failed with status')
+          ? rawMessage
+          : 'Your session has expired. Please sign in again.';
+
+      setAuthError(message);
+      if (wasAuthenticated || error?.status === 401) {
+        addToast(message, 'error');
+      }
+    },
+    [addToast, isSandboxMode]
+  );
+
+  const handleForbiddenError = useCallback(
+    (error: ApiClientError) => {
+      if (isSandboxMode) {
+        return;
+      }
+      const portalHint =
+        selectedPortalRef.current ?? readSelectedPortalFromStorage();
+
+      if (error.code === 'ACCOUNT_DEACTIVATED') {
+        cognitoAuth.clearSession();
+        if (oidcIsAuthenticatedRef.current) {
+          void oidcRemoveUserRef.current().catch(() => {});
+        }
+        setAccountDeactivatedMessage(
+          error.message || 'Your account has been deactivated by an administrator.'
+        );
+        setIsAuthenticated(false);
+        setAuthError(
+          error.message || 'Your account has been deactivated by an administrator.'
+        );
+        return;
+      }
+
+      if (error.code === 'PORTAL_UNAUTHORIZED') {
+        if (!oidcIsAuthenticatedRef.current) {
+          cognitoAuth.clearSession();
+        }
+        setPortalUnauthorized({
+          requiredPortal: error.requiredPortal ?? portalHint ?? 'student',
+          actualRole:
+            error.actualRole ?? currentUserRef.current.role ?? 'STUDENT',
+          message: error.message,
+        });
+        setAuthError(error.message);
+        return;
+      }
+
+      // Feature-level 403: keep session intact and surface API error toast cleanly
+      if (!isHydratingWorkspaceRef.current) {
+        addToast(
+          error.message || 'You do not have permission to perform this action.',
+          'error'
+        );
+      }
+    },
+    [addToast, isSandboxMode]
+  );
+
+  useEffect(() => {
+    if (isSandboxMode) {
+      return;
+    }
+
+    const unregisterUnauthorized = registerUnauthorizedHandler(handleSessionExpired);
+    const unregisterForbidden = registerForbiddenHandler(handleForbiddenError);
+    const unregisterRefresh = setTokenRefreshHandler(async () => {
+      const refreshedCognitoToken = await refreshStoredCognitoSession();
+      if (refreshedCognitoToken) {
+        return refreshedCognitoToken;
+      }
+
+      if (oidcIsAuthenticatedRef.current && oidcSigninSilentRef.current) {
+        try {
+          const refreshedUser = await oidcSigninSilentRef.current();
+          const nextOidcToken =
+            refreshedUser?.id_token ?? refreshedUser?.access_token ?? null;
+          if (nextOidcToken) {
+            cognitoAuth.setOidcBearerToken(nextOidcToken);
+            return nextOidcToken;
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      return null;
+    });
+
+    return () => {
+      unregisterUnauthorized();
+      unregisterForbidden();
+      unregisterRefresh();
+    };
+  }, [handleForbiddenError, handleSessionExpired, isSandboxMode]);
 
   // Sync OIDC or local backend session on mount and after Cognito Authorization Code callback
   useEffect(() => {
@@ -983,7 +1144,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setSettledOidcToken(null);
       }
 
-      const activeToken = cognitoAuth.getActiveAuthToken();
+      let activeToken = cognitoAuth.getActiveAuthToken();
+      if (!activeToken && !oidcIsAuthenticated && hasStoredCognitoRefreshToken()) {
+        const refreshedToken = await refreshStoredCognitoSession();
+        if (cancelled) return;
+        if (refreshedToken) {
+          activeToken = refreshedToken;
+        } else {
+          handleSessionExpired(
+            new ApiClientError(
+              'Your session has expired. Please sign in again.',
+              401,
+              'SESSION_EXPIRED'
+            )
+          );
+          setAuthLoading(false);
+          return;
+        }
+      }
+
       if (!activeToken) {
         if (!cancelled) {
           setIsAuthenticated(false);
@@ -1032,6 +1211,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         await hydrateAwsWorkspace(user);
         if (!cancelled) {
+          sessionExpiredHandledRef.current = false;
           setCurrentUser(user);
           setIsAuthenticated(true);
           setPortalUnauthorized(null);
@@ -1070,7 +1250,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           void oidcRemoveUser().catch(() => {});
         }
         setIsAuthenticated(false);
-        setAuthError(err instanceof Error ? err.message : 'Session expired.');
+        setAuthError(
+          err instanceof ApiClientError && err.status === 401
+            ? 'Your session has expired. Please sign in again.'
+            : err instanceof Error
+              ? err.message
+              : 'Session expired.'
+        );
       } finally {
         if (!cancelled) {
           if (oidcIsAuthenticated && oidcBearerToken) {
@@ -1088,6 +1274,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       cancelled = true;
     };
   }, [
+    handleSessionExpired,
     hydrateAwsWorkspace,
     isSandboxMode,
     oidcBearerToken,
@@ -1099,7 +1286,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const refreshWorkspaceData = useCallback(async () => {
     if (isSandboxMode) return;
-    if (!cognitoAuth.getActiveAuthToken()) return;
+    if (!cognitoAuth.getActiveAuthToken()) {
+      const refreshed = await refreshStoredCognitoSession();
+      if (!refreshed) return;
+    }
     const portalHint = selectedPortal ?? readSelectedPortalFromStorage();
     const user = await apiClient.fetchMe(portalHint ?? undefined);
     await hydrateAwsWorkspace(user);
@@ -1198,6 +1388,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
 
           await hydrateAwsWorkspace(user);
+          sessionExpiredHandledRef.current = false;
           setCurrentUser(user);
           setIsAuthenticated(true);
           setPendingChallenge(null);
@@ -1364,6 +1555,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             throw new Error(msg);
           }
           await hydrateAwsWorkspace(user);
+          sessionExpiredHandledRef.current = false;
           setCurrentUser(user);
           setIsAuthenticated(true);
           setPendingChallenge(null);

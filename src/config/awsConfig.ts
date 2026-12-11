@@ -36,6 +36,7 @@ function getDynamicOrigin(): string {
 
 export interface AwsEnvConfig {
   region: string;
+  cognitoRegion: string;
   cognitoUserPoolId: string;
   cognitoClientId: string;
   cognitoRedirectUri: string;
@@ -45,7 +46,10 @@ export interface AwsEnvConfig {
   cloudfrontDomain: string;
 }
 
-const resolvedRegion = readEnv('VITE_AWS_REGION') || DEFAULT_AWS_REGION;
+const resolvedRegion =
+  readEnv('VITE_COGNITO_REGION') ||
+  readEnv('VITE_AWS_REGION') ||
+  DEFAULT_AWS_REGION;
 const resolvedUserPoolId =
   readEnv('VITE_COGNITO_USER_POOL_ID') || DEFAULT_COGNITO_USER_POOL_ID;
 const resolvedClientId =
@@ -60,6 +64,7 @@ const resolvedApiGatewayUrl =
 
 export const awsEnvConfig: AwsEnvConfig = {
   region: resolvedRegion,
+  cognitoRegion: resolvedRegion,
   cognitoUserPoolId: resolvedUserPoolId,
   cognitoClientId: resolvedClientId,
   cognitoRedirectUri: resolvedRedirectUri,
@@ -70,7 +75,7 @@ export const awsEnvConfig: AwsEnvConfig = {
 };
 
 export const cognitoAuthConfig: AuthProviderNoUserManagerProps = {
-  authority: `https://cognito-idp.${awsEnvConfig.region}.amazonaws.com/${awsEnvConfig.cognitoUserPoolId}`,
+  authority: `https://cognito-idp.${awsEnvConfig.cognitoRegion}.amazonaws.com/${awsEnvConfig.cognitoUserPoolId}`,
   client_id: awsEnvConfig.cognitoClientId,
   redirect_uri: resolvedRedirectUri,
   post_logout_redirect_uri: resolvedRedirectUri,

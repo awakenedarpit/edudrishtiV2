@@ -1,0 +1,821 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  EduDrishti Phase 2 AWS SAM Infrastructure Template
+  (Private S3 + CloudFront OAC + Security Response Headers + API Gateway HTTP API
+  with Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions + CloudWatch + Least-Privilege IAM).
+  Phase 3 resources (Aurora, RDS Proxy, EventBridge, SQS, SNS/SES) are intentionally excluded.
+
+Parameters:
+  AppEnv:
+    Type: String
+    Default: development
+    AllowedValues:
+      - development
+      - staging
+      - production
+    Description: Target deployment environment (development | staging | production).
+
+  CognitoRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS region hosting the existing Amazon Cognito User Pool.
+
+  CognitoUserPoolId:
+    Type: String
+    Default: us-east-1_blt6qzv6M
+    AllowedPattern: '^[a-z]{2}-[a-z]+-\d_[A-Za-z0-9]+$'
+    Description: Existing Amazon Cognito User Pool ID (reused across environments).
+
+  CognitoClientId:
+    Type: String
+    Default: 4cef2pvemeh3a2i8dfcibadum9
+    MinLength: 10
+    Description: Existing Amazon Cognito User Pool App Client ID.
+
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+    Description: Pooled PostgreSQL connection URI injected at deploy time (never committed in plaintext).
+
+  DocumentsBucketName:
+    Type: String
+    Default: edudrishti-dev-documents
+    MinLength: 3
+    MaxLength: 63
+    Description: Name of the EXISTING private S3 documents vault bucket (this template does NOT create or delete it).
+
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: http://localhost:5173,http://localhost:4173
+    Description: Comma-separated CORS allowed origins for API Gateway and backend Express CORS.
+
+  CustomDomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom frontend domain name (e.g. app.edudrishti.example.com). Leave empty for default CloudFront domain.
+
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN in us-east-1 required when CustomDomainName is set.
+
+  CognitoProvisioningEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Enables Cognito admin user provisioning sync in AuthIdentityFunction.
+
+Mappings:
+  EnvConfigMap:
+    development:
+      NodeEnv: development
+      LogRetentionDays: 14
+      ThrottlingBurstLimit: 50
+      ThrottlingRateLimit: 25
+      DbPoolMax: '2'
+    staging:
+      NodeEnv: production
+      LogRetentionDays: 30
+      ThrottlingBurstLimit: 100
+      ThrottlingRateLimit: 50
+      DbPoolMax: '2'
+    production:
+      NodeEnv: production
+      LogRetentionDays: 90
+      ThrottlingBurstLimit: 200
+      ThrottlingRateLimit: 100
+      DbPoolMax: '2'
+
+Conditions:
+  HasCustomDomain: !And
+    - !Not [!Equals [!Ref CustomDomainName, '']]
+    - !Not [!Equals [!Ref AcmCertificateArn, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    MemorySize: 512
+    Timeout: 29
+    Environment:
+      Variables:
+        APP_ENV: !Ref AppEnv
+        NODE_ENV: !FindInMap [EnvConfigMap, !Ref AppEnv, NodeEnv]
+        DATABASE_URL: !Ref DatabaseUrl
+        DB_POOL_MAX: !FindInMap [EnvConfigMap, !Ref AppEnv, DbPoolMax]
+        COGNITO_REGION: !Ref CognitoRegion
+        COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+        COGNITO_CLIENT_ID: !Ref CognitoClientId
+        ALLOWED_ORIGINS: !Join [',', !Ref AllowedOrigins]
+        FRONTEND_ORIGIN: !If
+          - HasCustomDomain
+          - !Sub 'https://${CustomDomainName}'
+          - !Sub 'https://${FrontendDistribution.DomainName}'
+
+Resources:
+  # ===========================================================================
+  # 1. FRONTEND INFRASTRUCTURE (Private S3 + CloudFront OAC + Security Headers)
+  # ===========================================================================
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'edudrishti-${AppEnv}-frontend-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      Tags:
+        - Key: Project
+          Value: EduDrishti
+        - Key: Environment
+          Value: !Ref AppEnv
+        - Key: Component
+          Value: Frontend
+
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'edudrishti-${AppEnv}-frontend-oac'
+        Description: !Sub 'SigV4 Origin Access Control for EduDrishti ${AppEnv} frontend bucket'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendResponseHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub 'edudrishti-${AppEnv}-frontend-security-headers'
+        Comment: Security response headers for EduDrishti React SPA
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+        CustomHeadersConfig:
+          Items:
+            - Header: Permissions-Policy
+              Value: 'camera=(), microphone=(), geolocation=()'
+              Override: true
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub 'EduDrishti ${AppEnv} Frontend SPA Distribution'
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          # AWS Managed CachingDisabled policy for index.html & SPA route fallbacks
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          ResponseHeadersPolicyId: !Ref FrontendResponseHeadersPolicy
+        CacheBehaviors:
+          - PathPattern: /assets/*
+            TargetOriginId: FrontendS3Origin
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            CachedMethods:
+              - GET
+              - HEAD
+            # AWS Managed CachingOptimized policy for content-hashed Vite assets
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            ResponseHeadersPolicyId: !Ref FrontendResponseHeadersPolicy
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 0
+        Aliases: !If
+          - HasCustomDomain
+          - - !Ref CustomDomainName
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+      Tags:
+        - Key: Project
+          Value: EduDrishti
+        - Key: Environment
+          Value: !Ref AppEnv
+        - Key: Component
+          Value: Frontend
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}'
+
+  # Optional Route 53 DNS (documented without modifying DNS resources):
+  # When CustomDomainName and AcmCertificateArn (in us-east-1) are configured,
+  # create an A (and optionally AAAA) Alias record in your Route 53 Hosted Zone:
+  #   Type: AWS::Route53::RecordSet
+  #   Properties:
+  #     HostedZoneId: <YOUR_ROUTE53_HOSTED_ZONE_ID>
+  #     Name: !Ref CustomDomainName
+  #     Type: A
+  #     AliasTarget:
+  #       DNSName: !GetAtt FrontendDistribution.DomainName
+  #       HostedZoneId: Z2FDTNDATAQYW2  # Global CloudFront Route 53 Hosted Zone ID
+
+  # ===========================================================================
+  # 2. BACKEND API GATEWAY HTTP API + COGNITO JWT AUTHORIZER + ACCESS LOGS
+  # ===========================================================================
+  ApiGatewayAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/edudrishti-${AppEnv}-http-api'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  EduDrishtiHttpApi:
+    Type: AWS::Serverless::HttpApi
+    DependsOn: ApiGatewayAccessLogGroup
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins: !Ref AllowedOrigins
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        MaxAge: 3600
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiGatewayAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: !FindInMap [EnvConfigMap, !Ref AppEnv, ThrottlingBurstLimit]
+        ThrottlingRateLimit: !FindInMap [EnvConfigMap, !Ref AppEnv, ThrottlingRateLimit]
+        DetailedMetricsEnabled: true
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${CognitoRegion}.amazonaws.com/${CognitoUserPoolId}'
+              audience:
+                - !Ref CognitoClientId
+
+  # ===========================================================================
+  # 3. MODULAR LAMBDA FUNCTIONS (4) + CLOUDWATCH LOG GROUPS + LEAST-PRIVILEGE IAM
+  # ===========================================================================
+
+  # --- 3A. Auth & Identity Lambda ---
+  AuthIdentityLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-auth-identity'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  AuthIdentityRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-auth-identity-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AuthIdentityCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-auth-identity:log-stream:*'
+        - PolicyName: AuthIdentityCognitoAdminPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ScopedCognitoAdminUserSync
+                Effect: Allow
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminRemoveUserFromGroup
+                  - cognito-idp:AdminEnableUser
+                  - cognito-idp:AdminDisableUser
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminUpdateUserAttributes
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cognito-idp:${CognitoRegion}:${AWS::AccountId}:userpool/${CognitoUserPoolId}'
+
+  AuthIdentityFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AuthIdentityLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-auth-identity'
+      CodeUri: ../../backend
+      Handler: dist/src/lambda/authIdentityHandler.handler
+      Role: !GetAtt AuthIdentityRole.Arn
+      Description: Auth, health check, closed-portal guard, user profile, and admin user/audit APIs
+      Environment:
+        Variables:
+          COGNITO_PROVISIONING_ENABLED: !Ref CognitoProvisioningEnabled
+      Events:
+        RootHealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        ApiHealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        ClosedRegisterRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/register
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        ClosedSignupRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/signup
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        LocalLoginOpen:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/local-login
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        CompleteNewPasswordOpen:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/complete-new-password
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        ClosedAuthRegister:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/register
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        ClosedAuthSignup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/signup
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        AuthProtectedProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/{proxy+}
+            Method: ANY
+        UsersProtectedProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/users/{proxy+}
+            Method: ANY
+        AdminProtectedProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/admin/{proxy+}
+            Method: ANY
+
+  # --- 3B. Academics & S3 Document Vault Lambda ---
+  AcademicsVaultLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-academics-vault'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  AcademicsVaultRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-academics-vault-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AcademicsVaultCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-academics-vault:log-stream:*'
+        - PolicyName: AcademicsVaultS3DocumentsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListEduDrishtiDocumentPrefixesOnly
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}'
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - 'pyqs/*'
+                      - 'study-resources/*'
+                      - 'notes-pool/*'
+                      - 'group-attachments/*'
+              - Sid: ObjectActionsInVaultPrefixesOnly
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:HeadObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/pyqs/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/study-resources/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/notes-pool/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/group-attachments/*'
+
+  AcademicsVaultFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AcademicsVaultLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-academics-vault'
+      CodeUri: ../../backend
+      Handler: dist/src/lambda/academicsVaultHandler.handler
+      Role: !GetAtt AcademicsVaultRole.Arn
+      Description: Academic hierarchy, subjects, PYQs, study resources, notes pool, and presigned S3 document vault APIs
+      Environment:
+        Variables:
+          AWS_S3_BUCKET: !Ref DocumentsBucketName
+      Events:
+        AcademicsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/academics/{proxy+}
+            Method: ANY
+        SubjectsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/subjects
+            Method: ANY
+        SubjectsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/subjects/{proxy+}
+            Method: ANY
+        PyqsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/pyqs
+            Method: ANY
+        PyqsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/pyqs/{proxy+}
+            Method: ANY
+        ResourcesRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/resources
+            Method: ANY
+        ResourcesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/resources/{proxy+}
+            Method: ANY
+        NotesPoolRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes-pool
+            Method: ANY
+        NotesPoolProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes-pool/{proxy+}
+            Method: ANY
+        FilesRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/files
+            Method: ANY
+        FilesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/files/{proxy+}
+            Method: ANY
+
+  # --- 3C. Groups & Collaboration Lambda ---
+  GroupsCollabLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-groups-collab'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  GroupsCollabRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-groups-collab-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: GroupsCollabCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-groups-collab:log-stream:*'
+
+  GroupsCollabFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: GroupsCollabLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-groups-collab'
+      CodeUri: ../../backend
+      Handler: dist/src/lambda/groupsCollabHandler.handler
+      Role: !GetAtt GroupsCollabRole.Arn
+      Description: Study groups, membership/join requests, and student/admin dashboard summary APIs
+      Events:
+        GroupsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/groups
+            Method: ANY
+        GroupsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/groups/{proxy+}
+            Method: ANY
+        StudyGroupsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/study-groups
+            Method: ANY
+        StudyGroupsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/study-groups/{proxy+}
+            Method: ANY
+        DashboardProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/dashboard/{proxy+}
+            Method: ANY
+
+  # --- 3D. Peer Matching & Notifications API Lambda ---
+  PeerMatchingApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-peer-matching-api'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  PeerMatchingApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-peer-matching-api-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PeerMatchingApiCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-peer-matching-api:log-stream:*'
+
+  PeerMatchingApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: PeerMatchingApiLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-peer-matching-api'
+      CodeUri: ../../backend
+      Handler: dist/src/lambda/peerMatchingApiHandler.handler
+      Role: !GetAtt PeerMatchingApiRole.Arn
+      Description: Unified peer connect, learning opportunities, tutors, matching, collaborations, and notifications APIs
+      Events:
+        LearningOpportunitiesRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/learning-opportunities
+            Method: ANY
+        LearningOpportunitiesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/learning-opportunities/{proxy+}
+            Method: ANY
+        PeerProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/peer/{proxy+}
+            Method: ANY
+        NotificationsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notifications
+            Method: ANY
+        NotificationsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notifications/{proxy+}
+            Method: ANY
+        TutorsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutors
+            Method: ANY
+        TutorsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutors/{proxy+}
+            Method: ANY
+        MatchingProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/matching/{proxy+}
+            Method: ANY
+
+Outputs:
+  FrontendBucketName:
+    Description: Private S3 bucket hosting the compiled Vite frontend bundle
+    Value: !Ref FrontendBucket
+
+  FrontendDistributionId:
+    Description: CloudFront Distribution ID (used for cache invalidations after S3 sync)
+    Value: !Ref FrontendDistribution
+
+  FrontendDistributionDomainName:
+    Description: CloudFront Distribution domain name
+    Value: !GetAtt FrontendDistribution.DomainName
+
+  FrontendUrl:
+    Description: Public HTTPS URL for the EduDrishti frontend
+    Value: !If
+      - HasCustomDomain
+      - !Sub 'https://${CustomDomainName}'
+      - !Sub 'https://${FrontendDistribution.DomainName}'
+
+  ApiBaseUrl:
+    Description: Base HTTPS URL for API Gateway HTTP API ($default stage)
+    Value: !Sub 'https://${EduDrishtiHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+
+  HttpApiId:
+    Description: API Gateway HTTP API ID
+    Value: !Ref EduDrishtiHttpApi
+
+  AuthIdentityFunctionArn:
+    Description: ARN of the Auth & Identity Lambda function
+    Value: !GetAtt AuthIdentityFunction.Arn
+
+  AcademicsVaultFunctionArn:
+    Description: ARN of the Academics & Document Vault Lambda function
+    Value: !GetAtt AcademicsVaultFunction.Arn
+
+  GroupsCollabFunctionArn:
+    Description: ARN of the Groups & Collaboration Lambda function
+    Value: !GetAtt GroupsCollabFunction.Arn
+
+  PeerMatchingApiFunctionArn:
+    Description: ARN of the Peer Matching & Notifications Lambda function
+    Value: !GetAtt PeerMatchingApiFunction.Arn

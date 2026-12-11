@@ -1,0 +1,42 @@
+[
+  {
+    "ParameterKey": "AppEnv",
+    "ParameterValue": "production"
+  },
+  {
+    "ParameterKey": "CognitoRegion",
+    "ParameterValue": "us-east-1"
+  },
+  {
+    "ParameterKey": "CognitoUserPoolId",
+    "ParameterValue": "us-east-1_blt6qzv6M"
+  },
+  {
+    "ParameterKey": "CognitoClientId",
+    "ParameterValue": "4cef2pvemeh3a2i8dfcibadum9"
+  },
+  {
+    "ParameterKey": "DatabaseUrl",
+    "ParameterValue": "REPLACE_WITH_POOLED_POSTGRES_URI"
+  },
+  {
+    "ParameterKey": "DocumentsBucketName",
+    "ParameterValue": "edudrishti-prod-documents"
+  },
+  {
+    "ParameterKey": "AllowedOrigins",
+    "ParameterValue": "https://app.edudrishti.example.com"
+  },
+  {
+    "ParameterKey": "CustomDomainName",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "AcmCertificateArn",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "CognitoProvisioningEnabled",
+    "ParameterValue": "true"
+  }
+]

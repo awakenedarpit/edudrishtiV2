@@ -89,7 +89,8 @@ function isTransientConnectionError(err: unknown): boolean {
 
 export function getPool(): Pool {
   if (!sharedPool) {
-    sharedPool = createPool(env.DATABASE_URL, 10);
+    const maxConnections = env.DB_POOL_MAX ?? (env.IS_LAMBDA ? 2 : 10);
+    sharedPool = createPool(env.DATABASE_URL, maxConnections);
   }
   return sharedPool;
 }

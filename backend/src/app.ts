@@ -1,13 +1,13 @@
 import cors from 'cors';
-import express, { type Express } from 'express';
+import express, { type Express, type Router } from 'express';
 import helmet from 'helmet';
 import { env } from './config/env';
 import * as healthController from './controllers/healthController';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
-import v1Router from './routes';
+import { createV1Router } from './routes';
 import { requestLoggerMiddleware } from './utils/logger';
 
-export function createApp(): Express {
+export function createApp(mountRoutes?: (v1Router: Router) => void): Express {
   const app = express();
 
   app.disable('x-powered-by');
@@ -35,7 +35,7 @@ export function createApp(): Express {
   app.use(requestLoggerMiddleware);
 
   app.get('/health', healthController.getHealth);
-  app.use('/api/v1', v1Router);
+  app.use('/api/v1', createV1Router(mountRoutes));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

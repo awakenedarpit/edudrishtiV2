@@ -1,0 +1,588 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  EduDrishti Phase 2 Modular Backend SAM Template Reference
+  (API Gateway HTTP API + Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions + CloudWatch + IAM).
+  Matches the backend section of infrastructure/aws/template.yaml.
+
+Parameters:
+  AppEnv:
+    Type: String
+    Default: development
+    AllowedValues:
+      - development
+      - staging
+      - production
+
+  CognitoRegion:
+    Type: String
+    Default: us-east-1
+
+  CognitoUserPoolId:
+    Type: String
+    Default: us-east-1_blt6qzv6M
+
+  CognitoClientId:
+    Type: String
+    Default: 4cef2pvemeh3a2i8dfcibadum9
+
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+
+  DocumentsBucketName:
+    Type: String
+    Default: edudrishti-dev-documents
+
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: http://localhost:5173,http://localhost:4173
+
+  CognitoProvisioningEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+
+Mappings:
+  EnvConfigMap:
+    development:
+      NodeEnv: development
+      LogRetentionDays: 14
+      ThrottlingBurstLimit: 50
+      ThrottlingRateLimit: 25
+      DbPoolMax: '2'
+    staging:
+      NodeEnv: production
+      LogRetentionDays: 30
+      ThrottlingBurstLimit: 100
+      ThrottlingRateLimit: 50
+      DbPoolMax: '2'
+    production:
+      NodeEnv: production
+      LogRetentionDays: 90
+      ThrottlingBurstLimit: 200
+      ThrottlingRateLimit: 100
+      DbPoolMax: '2'
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    MemorySize: 512
+    Timeout: 29
+    Environment:
+      Variables:
+        APP_ENV: !Ref AppEnv
+        NODE_ENV: !FindInMap [EnvConfigMap, !Ref AppEnv, NodeEnv]
+        DATABASE_URL: !Ref DatabaseUrl
+        DB_POOL_MAX: !FindInMap [EnvConfigMap, !Ref AppEnv, DbPoolMax]
+        COGNITO_REGION: !Ref CognitoRegion
+        COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+        COGNITO_CLIENT_ID: !Ref CognitoClientId
+        ALLOWED_ORIGINS: !Join [',', !Ref AllowedOrigins]
+        FRONTEND_ORIGIN: !Select [0, !Ref AllowedOrigins]
+
+Resources:
+  ApiGatewayAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/edudrishti-${AppEnv}-http-api'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  EduDrishtiHttpApi:
+    Type: AWS::Serverless::HttpApi
+    DependsOn: ApiGatewayAccessLogGroup
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins: !Ref AllowedOrigins
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        MaxAge: 3600
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiGatewayAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: !FindInMap [EnvConfigMap, !Ref AppEnv, ThrottlingBurstLimit]
+        ThrottlingRateLimit: !FindInMap [EnvConfigMap, !Ref AppEnv, ThrottlingRateLimit]
+        DetailedMetricsEnabled: true
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${CognitoRegion}.amazonaws.com/${CognitoUserPoolId}'
+              audience:
+                - !Ref CognitoClientId
+
+  AuthIdentityLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-auth-identity'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  AuthIdentityRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-auth-identity-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AuthIdentityCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-auth-identity:log-stream:*'
+        - PolicyName: AuthIdentityCognitoAdminPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ScopedCognitoAdminUserSync
+                Effect: Allow
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminRemoveUserFromGroup
+                  - cognito-idp:AdminEnableUser
+                  - cognito-idp:AdminDisableUser
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminUpdateUserAttributes
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cognito-idp:${CognitoRegion}:${AWS::AccountId}:userpool/${CognitoUserPoolId}'
+
+  AuthIdentityFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AuthIdentityLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-auth-identity'
+      CodeUri: ../../../backend
+      Handler: dist/src/lambda/authIdentityHandler.handler
+      Role: !GetAtt AuthIdentityRole.Arn
+      Environment:
+        Variables:
+          COGNITO_PROVISIONING_ENABLED: !Ref CognitoProvisioningEnabled
+      Events:
+        RootHealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        ApiHealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        ClosedRegisterRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/register
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        ClosedSignupRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/signup
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        LocalLoginOpen:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/local-login
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        CompleteNewPasswordOpen:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/complete-new-password
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        ClosedAuthRegister:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/register
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        ClosedAuthSignup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/signup
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        AuthProtectedProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/auth/{proxy+}
+            Method: ANY
+        UsersProtectedProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/users/{proxy+}
+            Method: ANY
+        AdminProtectedProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/admin/{proxy+}
+            Method: ANY
+
+  AcademicsVaultLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-academics-vault'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  AcademicsVaultRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-academics-vault-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AcademicsVaultCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-academics-vault:log-stream:*'
+        - PolicyName: AcademicsVaultS3DocumentsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListEduDrishtiDocumentPrefixesOnly
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}'
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - 'pyqs/*'
+                      - 'study-resources/*'
+                      - 'notes-pool/*'
+                      - 'group-attachments/*'
+              - Sid: ObjectActionsInVaultPrefixesOnly
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:HeadObject
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/pyqs/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/study-resources/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/notes-pool/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/group-attachments/*'
+
+  AcademicsVaultFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AcademicsVaultLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-academics-vault'
+      CodeUri: ../../../backend
+      Handler: dist/src/lambda/academicsVaultHandler.handler
+      Role: !GetAtt AcademicsVaultRole.Arn
+      Environment:
+        Variables:
+          AWS_S3_BUCKET: !Ref DocumentsBucketName
+      Events:
+        AcademicsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/academics/{proxy+}
+            Method: ANY
+        SubjectsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/subjects
+            Method: ANY
+        SubjectsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/subjects/{proxy+}
+            Method: ANY
+        PyqsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/pyqs
+            Method: ANY
+        PyqsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/pyqs/{proxy+}
+            Method: ANY
+        ResourcesRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/resources
+            Method: ANY
+        ResourcesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/resources/{proxy+}
+            Method: ANY
+        NotesPoolRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes-pool
+            Method: ANY
+        NotesPoolProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes-pool/{proxy+}
+            Method: ANY
+        FilesRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/files
+            Method: ANY
+        FilesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/files/{proxy+}
+            Method: ANY
+
+  GroupsCollabLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-groups-collab'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  GroupsCollabRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-groups-collab-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: GroupsCollabCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-groups-collab:log-stream:*'
+
+  GroupsCollabFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: GroupsCollabLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-groups-collab'
+      CodeUri: ../../../backend
+      Handler: dist/src/lambda/groupsCollabHandler.handler
+      Role: !GetAtt GroupsCollabRole.Arn
+      Events:
+        GroupsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/groups
+            Method: ANY
+        GroupsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/groups/{proxy+}
+            Method: ANY
+        StudyGroupsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/study-groups
+            Method: ANY
+        StudyGroupsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/study-groups/{proxy+}
+            Method: ANY
+        DashboardProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/dashboard/{proxy+}
+            Method: ANY
+
+  PeerMatchingApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-peer-matching-api'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  PeerMatchingApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-peer-matching-api-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PeerMatchingApiCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-peer-matching-api:log-stream:*'
+
+  PeerMatchingApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: PeerMatchingApiLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-peer-matching-api'
+      CodeUri: ../../../backend
+      Handler: dist/src/lambda/peerMatchingApiHandler.handler
+      Role: !GetAtt PeerMatchingApiRole.Arn
+      Events:
+        LearningOpportunitiesRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/learning-opportunities
+            Method: ANY
+        LearningOpportunitiesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/learning-opportunities/{proxy+}
+            Method: ANY
+        PeerProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/peer/{proxy+}
+            Method: ANY
+        NotificationsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notifications
+            Method: ANY
+        NotificationsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notifications/{proxy+}
+            Method: ANY
+        TutorsRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutors
+            Method: ANY
+        TutorsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutors/{proxy+}
+            Method: ANY
+        MatchingProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/matching/{proxy+}
+            Method: ANY
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base HTTPS URL for API Gateway HTTP API ($default stage)
+    Value: !Sub 'https://${EduDrishtiHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+
+  HttpApiId:
+    Description: API Gateway HTTP API ID
+    Value: !Ref EduDrishtiHttpApi
+
+  AuthIdentityFunctionArn:
+    Value: !GetAtt AuthIdentityFunction.Arn
+
+  AcademicsVaultFunctionArn:
+    Value: !GetAtt AcademicsVaultFunction.Arn
+
+  GroupsCollabFunctionArn:
+    Value: !GetAtt GroupsCollabFunction.Arn
+
+  PeerMatchingApiFunctionArn:
+    Value: !GetAtt PeerMatchingApiFunction.Arn

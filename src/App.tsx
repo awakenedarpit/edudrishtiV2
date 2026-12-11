@@ -211,6 +211,7 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/" element={<RootRedirect />} />
+      <Route path="/dashboard" element={<RootRedirect />} />
       <Route path="/unauthorized" element={<UnauthorizedPortalScreen />} />
       <Route path="/deactivated" element={<AccountDeactivatedScreen />} />
 
@@ -233,6 +234,10 @@ function AppRoutes() {
         <Route path="/student/notes-pool" element={<NotesPoolPage />} />
         <Route path="/student/subjects" element={<SubjectDiscoveryPage />} />
         <Route path="/student/groups" element={<StudyGroupsPage />} />
+        <Route
+          path="/student/study-groups"
+          element={<Navigate to="/student/groups" replace />}
+        />
         <Route path="/student/groups/:groupId" element={<StudyGroupDetailPage />} />
         <Route path="/student/peer-connect" element={<PeerConnectPage />} />
         <Route path="/student/tutoring" element={<PeerTutoringPage />} />
@@ -248,6 +253,7 @@ function AppRoutes() {
 
       {/* Protected Admin Portal Routes (ADMIN or SUPER_ADMIN only) */}
       <Route element={<AdminRoute />}>
+        <Route path="/admin" element={<Navigate to="/admin/dashboard" replace />} />
         <Route path="/admin/dashboard" element={<AdminDashboardPage />} />
         <Route path="/admin/students" element={<AdminStudentsPage />} />
         <Route path="/admin/pyqs" element={<AdminPyqsPage />} />
