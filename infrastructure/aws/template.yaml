@@ -39,7 +39,7 @@ Parameters:
     Default: ''
     NoEcho: true
     Description: >
-      Development / Render-compatible fallback PostgreSQL connection URI when
+      Development fallback PostgreSQL connection URI when
       DatabaseSecretArn is empty (never committed in plaintext).
 
   DatabaseSecretArn:
@@ -547,6 +547,18 @@ Resources:
             ApiId: !Ref EduDrishtiHttpApi
             Path: /api/v1/auth/{proxy+}
             Method: ANY
+        UsersList:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/users
+            Method: GET
+        UsersCreate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/users
+            Method: POST
         UsersProtectedProxy:
           Type: HttpApi
           Properties:
@@ -705,6 +717,24 @@ Resources:
           Properties:
             ApiId: !Ref EduDrishtiHttpApi
             Path: /api/v1/resources/{proxy+}
+            Method: ANY
+        NotesList:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes
+            Method: GET
+        NotesCreate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes
+            Method: POST
+        NotesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/notes/{proxy+}
             Method: ANY
         NotesPoolRoot:
           Type: HttpApi
@@ -907,6 +937,24 @@ Resources:
           Properties:
             ApiId: !Ref EduDrishtiHttpApi
             Path: /api/v1/learning-opportunities/{proxy+}
+            Method: ANY
+        PeerMatchesList:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/peer-matches
+            Method: GET
+        PeerMatchesCreate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/peer-matches
+            Method: POST
+        PeerMatchesProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/peer-matches/{proxy+}
             Method: ANY
         PeerProxy:
           Type: HttpApi

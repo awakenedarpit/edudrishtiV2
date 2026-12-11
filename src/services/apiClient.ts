@@ -2679,6 +2679,51 @@ interface RawLocalAuthPayload {
   user?: Record<string, unknown>;
 }
 
+export interface ListUsersQuery {
+  role?: UserRole;
+  status?: AccountStatus | 'ACTIVE' | 'INACTIVE';
+  branch?: string;
+  semester?: number;
+  search?: string;
+}
+
+export interface CreateUserPayload {
+  name: string;
+  email: string;
+  role?: UserRole;
+  status?: AccountStatus | 'ACTIVE' | 'INACTIVE';
+  memberId?: string;
+  studentId?: string;
+  adminId?: string;
+  branch?: string;
+  semester?: number;
+  academicYear?: string;
+  temporaryPassword?: string;
+  permissions?: AuthUser['permissions'];
+  bio?: string;
+  subjects?: string[];
+  skills?: string[];
+  studyPreferences?: string[];
+  studyMode?: StudyMode;
+  availabilitySlots?: string[];
+  isTutor?: boolean;
+}
+
+export interface ListPeerMatchesQuery {
+  status?: PeerMatchStatus | 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'CANCELLED' | string;
+  direction?: 'incoming' | 'outgoing' | 'all';
+  candidateId?: string;
+  requesterId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface UpdatePeerMatchStatusPayload {
+  action?: 'Accept' | 'Decline' | 'Cancel';
+  status?: PeerMatchStatus | 'ACCEPTED' | 'DECLINED' | 'CANCELLED' | string;
+  note?: string;
+}
+
 export const apiClient = {
   // Health
   async getHealth(): Promise<Record<string, unknown>> {
@@ -2837,6 +2882,90 @@ export const apiClient = {
 
   async getStudentDashboard(idToken?: string): Promise<StudentDashboardSummary> {
     return request<StudentDashboardSummary>('/dashboard/student', { idToken });
+  },
+
+  // Users (/api/v1/users)
+  async listUsers(
+    query?: ListUsersQuery,
+    idToken?: string
+  ): Promise<AuthUser[]> {
+    const normalizedStatus =
+      query?.status === undefined
+        ? undefined
+        : query.status.toUpperCase() === 'INACTIVE'
+          ? 'INACTIVE'
+          : 'ACTIVE';
+    const res = await request<
+      Record<string, unknown>[] | { users?: Record<string, unknown>[] }
+    >(
+      `/users${buildQuery(
+        query ? { ...query, status: normalizedStatus } : undefined
+      )}`,
+      { idToken }
+    );
+    const list = Array.isArray(res) ? res : res.users ?? [];
+    return list.map(mapRawUser);
+  },
+
+  async createUser(
+    payload: CreateUserPayload,
+    idToken?: string
+  ): Promise<AuthUser> {
+    const body: Record<string, unknown> = {
+      ...payload,
+      ...(payload.status !== undefined
+        ? {
+            status:
+              payload.status.toUpperCase() === 'INACTIVE'
+                ? 'INACTIVE'
+                : 'ACTIVE',
+          }
+        : {}),
+    };
+    const res = await request<
+      Record<string, unknown> | { user?: Record<string, unknown> }
+    >('/users', {
+      method: 'POST',
+      body,
+      idToken,
+    });
+    const raw =
+      'user' in res && res.user
+        ? (res.user as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawUser(raw);
+  },
+
+  async getUserById(userId: string, idToken?: string): Promise<AuthUser> {
+    const res = await request<
+      Record<string, unknown> | { user?: Record<string, unknown> }
+    >(`/users/${encodeURIComponent(userId)}`, { idToken });
+    const raw =
+      'user' in res && res.user
+        ? (res.user as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawUser(raw);
+  },
+
+  async updateUserStatus(
+    userId: string,
+    status: AccountStatus | 'ACTIVE' | 'INACTIVE',
+    idToken?: string
+  ): Promise<AuthUser> {
+    const normalizedStatus =
+      status.toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    const res = await request<
+      Record<string, unknown> | { user?: Record<string, unknown> }
+    >(`/users/${encodeURIComponent(userId)}/status`, {
+      method: 'PATCH',
+      body: { status: normalizedStatus },
+      idToken,
+    });
+    const raw =
+      'user' in res && res.user
+        ? (res.user as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawUser(raw);
   },
 
   // Admin: Students
@@ -3520,6 +3649,20 @@ export const apiClient = {
     };
   },
 
+  async getResourceById(
+    resourceId: string,
+    idToken?: string
+  ): Promise<StudyResource> {
+    const res = await request<
+      Record<string, unknown> | { resource?: Record<string, unknown> }
+    >(`/resources/${encodeURIComponent(resourceId)}`, { idToken });
+    const raw =
+      'resource' in res && res.resource
+        ? (res.resource as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawResource(raw);
+  },
+
   async createResource(
     payload: Omit<CreateStudyResourcePayload, 'file'>,
     idToken?: string
@@ -3849,6 +3992,20 @@ export const apiClient = {
         ? (res.group as Record<string, unknown>)
         : (res as Record<string, unknown>);
     return mapRawGroup(raw);
+  },
+
+  async removeStudyGroupMember(
+    groupId: string,
+    userId: string,
+    idToken?: string
+  ): Promise<void> {
+    await request<unknown>(
+      `/study-groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'DELETE',
+        idToken,
+      }
+    );
   },
 
   async listGroupJoinRequests(
@@ -4487,7 +4644,19 @@ export const apiClient = {
     return mapRawPeerMatchRequest(raw);
   },
 
-  async listPeerMatches(idToken?: string): Promise<PeerMatchesOverview> {
+  async listPeerMatches(
+    queryOrIdToken?: ListPeerMatchesQuery | string,
+    idToken?: string
+  ): Promise<PeerMatchesOverview> {
+    const isQueryObject =
+      queryOrIdToken !== undefined && typeof queryOrIdToken !== 'string';
+    const resolvedIdToken =
+      typeof queryOrIdToken === 'string' ? queryOrIdToken : idToken;
+    const queryPath = isQueryObject
+      ? `/peer-matches${buildQuery(
+          queryOrIdToken as Record<string, string | number | boolean | undefined>
+        )}`
+      : '/peer/matches';
     const res = await request<
       | Record<string, unknown>[]
       | {
@@ -4502,7 +4671,7 @@ export const apiClient = {
           blockedIds?: string[];
           blockedUserIds?: string[];
         }
-    >('/peer/matches', { idToken });
+    >(queryPath, { idToken: resolvedIdToken });
 
     if (Array.isArray(res)) {
       const mapped = res.map(mapRawPeerMatchRequest);
@@ -4573,6 +4742,73 @@ export const apiClient = {
         ? (res.blockedPeerIds ?? res.blockedIds ?? res.blockedUserIds)
         : [],
     };
+  },
+
+  async createPeerMatch(
+    payload: CreatePeerMatchPayload,
+    idToken?: string
+  ): Promise<PeerMatchRequest> {
+    const body: Record<string, unknown> = {
+      candidateId: payload.candidateId,
+    };
+    if (payload.opportunityId) {
+      body.opportunityId = payload.opportunityId;
+    }
+    if (payload.targetOpportunityId) {
+      body.targetOpportunityId = payload.targetOpportunityId;
+    }
+    if (payload.learningRequestId) {
+      body.learningRequestId = payload.learningRequestId;
+    }
+    if (payload.note !== undefined) {
+      body.note = payload.note;
+    }
+
+    const res = await request<
+      Record<string, unknown> | { match?: Record<string, unknown> }
+    >('/peer-matches', {
+      method: 'POST',
+      body,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'match' in res && res.match
+        ? (res.match as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawPeerMatchRequest(raw);
+  },
+
+  async getPeerMatchById(
+    matchId: string,
+    idToken?: string
+  ): Promise<PeerMatchRequest> {
+    const res = await request<
+      Record<string, unknown> | { match?: Record<string, unknown> }
+    >(`/peer-matches/${encodeURIComponent(matchId)}`, { idToken });
+    const raw =
+      res && typeof res === 'object' && 'match' in res && res.match
+        ? (res.match as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawPeerMatchRequest(raw);
+  },
+
+  async updatePeerMatchStatus(
+    matchId: string,
+    payload: UpdatePeerMatchStatusPayload,
+    idToken?: string
+  ): Promise<PeerMatchRequest> {
+    const res = await request<
+      Record<string, unknown> | { match?: Record<string, unknown> }
+    >(`/peer-matches/${encodeURIComponent(matchId)}/status`, {
+      method: 'PATCH',
+      body: payload,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'match' in res && res.match
+        ? (res.match as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawPeerMatchRequest(raw);
   },
 
   async respondPeerMatch(

@@ -12,6 +12,7 @@ import notesPoolRouter from './notesPool';
 import notificationsRouter from './notifications';
 import peerRouter from './peer';
 import peerLearningRouter from './peerLearning';
+import peerMatchesRouter from './peerMatches';
 import pyqsRouter from './pyqs';
 import resourcesRouter from './resources';
 import subjectsRouter from './subjects';
@@ -44,6 +45,7 @@ export function mountAcademicsVaultRoutes(
   router.use('/pyqs', pyqsRouter);
   router.use('/resources', resourcesRouter);
   router.use('/notes-pool', notesPoolRouter);
+  router.use('/notes', notesPoolRouter);
   router.use('/files', filesRouter);
   return router;
 }
@@ -70,6 +72,7 @@ export function mountPeerMatchingApiRoutes(
   }
   router.use('/learning-opportunities', learningOpportunitiesRouter);
   router.use('/peer', peerRouter);
+  router.use('/peer-matches', peerMatchesRouter);
   router.use('/notifications', notificationsRouter);
   router.use('/', peerLearningRouter);
   return router;

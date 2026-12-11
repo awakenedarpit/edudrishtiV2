@@ -272,6 +272,24 @@ export async function getMatches(
   }
 }
 
+export async function getMatchById(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      sendError(res, 401, 'UNAUTHORIZED', 'Authentication is required.');
+      return;
+    }
+    const { id } = (req.validated?.params ?? req.params) as { id: string };
+    const match = await peerConnectService.getPeerMatchById(req.auth.user, id);
+    sendSuccess(res, { match });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function patchMatch(
   req: Request,
   res: Response,

@@ -906,6 +906,81 @@ export async function leaveGroup(
   });
 }
 
+export async function removeGroupMember(
+  actor: AuthenticatedUser,
+  groupId: string,
+  userId: string
+): Promise<{
+  removed: true;
+  groupId: string;
+  userId: string;
+  group: StudyGroupDto;
+}> {
+  return withTransaction(async (client) => {
+    const groupRes = await client.query<{
+      id: string;
+      name: string;
+      creator_id: string | null;
+    }>(
+      'SELECT id, name, creator_id FROM study_groups WHERE id = $1 FOR UPDATE',
+      [groupId]
+    );
+    const groupRow = groupRes.rows[0];
+    if (!groupRow) {
+      throw new NotFoundError('Study group not found.');
+    }
+
+    if (!canManageGroup(actor, groupRow.creator_id)) {
+      throw new ForbiddenError(
+        'Only the group creator or an administrator can remove members from this study group.'
+      );
+    }
+
+    if (groupRow.creator_id && groupRow.creator_id === userId) {
+      throw new BadRequestError(
+        'Cannot remove the group creator from the study group.',
+        'CANNOT_REMOVE_CREATOR'
+      );
+    }
+
+    const membershipRes = await client.query<{
+      id: string;
+      member_role: string;
+    }>(
+      'SELECT id, member_role FROM group_memberships WHERE group_id = $1 AND user_id = $2 LIMIT 1',
+      [groupId, userId]
+    );
+    if (!membershipRes.rows[0]) {
+      throw new NotFoundError('Member not found in this study group.');
+    }
+
+    await client.query(
+      'DELETE FROM group_memberships WHERE group_id = $1 AND user_id = $2',
+      [groupId, userId]
+    );
+
+    await writeAuditLog(
+      {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action: `Removed member ${userId} from study group '${groupRow.name}'`,
+        target: `${groupId}:${userId}`,
+        category: 'collaboration',
+      },
+      client
+    );
+
+    const group = await fetchGroupWithMembers(groupId, actor, client);
+    return {
+      removed: true,
+      groupId,
+      userId,
+      group: group!,
+    };
+  });
+}
+
 export async function listJoinRequests(
   actor: AuthenticatedUser,
   groupId: string

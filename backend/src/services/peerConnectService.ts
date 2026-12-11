@@ -2101,6 +2101,46 @@ export async function listMyPeerMatches(
   };
 }
 
+export async function getPeerMatchById(
+  actor: AuthenticatedUser,
+  matchId: string
+): Promise<PeerMatchRequestDto> {
+  const res = await query<RawMatchRequestRow>(
+    `SELECT pmr.*,
+            req_u.name AS requester_name, req_u.branch AS requester_branch, req_u.semester AS requester_semester,
+            cand_u.name AS candidate_name, cand_u.branch AS candidate_branch, cand_u.semester AS candidate_semester,
+            COALESCE(lo.subject_name, plr.subject_name) AS subject_name,
+            COALESCE(lo.subject_code, plr.subject_code) AS subject_code,
+            COALESCE(lo.selected_topics, plr.selected_topics) AS selected_topics,
+            COALESCE(lo.learning_goal, plr.learning_goal) AS learning_goal,
+            COALESCE(lo.learning_format, plr.learning_format) AS learning_format
+     FROM peer_match_requests pmr
+     JOIN users req_u ON req_u.id = pmr.requester_id
+     JOIN users cand_u ON cand_u.id = pmr.candidate_id
+     LEFT JOIN learning_opportunities lo ON lo.id = pmr.opportunity_id
+     LEFT JOIN peer_learning_requests plr ON plr.id = pmr.learning_request_id
+     WHERE pmr.id = $1
+     LIMIT 1`,
+    [matchId]
+  );
+
+  const row = res.rows[0];
+  if (!row) {
+    throw new NotFoundError('Match request not found.', 'MATCH_REQUEST_NOT_FOUND');
+  }
+
+  const isParticipant =
+    row.requester_id === actor.id || row.candidate_id === actor.id;
+  if (!isParticipant && actor.role !== 'SUPER_ADMIN') {
+    throw new ForbiddenError(
+      'You are not authorized to view this match request.',
+      'FORBIDDEN'
+    );
+  }
+
+  return mapMatchRequestRow(row, actor.id);
+}
+
 export async function respondToPeerMatch(
   actor: AuthenticatedUser,
   matchId: string,

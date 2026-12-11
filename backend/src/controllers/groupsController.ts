@@ -215,6 +215,31 @@ export async function postLeaveGroup(
   }
 }
 
+export async function deleteGroupMember(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      sendError(res, 401, 'UNAUTHORIZED', 'Authentication is required.');
+      return;
+    }
+    const { groupId, userId } = (req.validated?.params ?? req.params) as {
+      groupId: string;
+      userId: string;
+    };
+    const result = await groupsService.removeGroupMember(
+      req.auth.user,
+      groupId,
+      userId
+    );
+    sendSuccess(res, result);
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function getJoinRequests(
   req: Request,
   res: Response,

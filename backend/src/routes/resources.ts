@@ -24,6 +24,11 @@ router.get(
   validateQuery(listResourcesQuerySchema),
   vaultController.getResources
 );
+router.get(
+  '/:id',
+  validateParams(fileIdParamSchema),
+  vaultController.getResourceById
+);
 router.post(
   '/upload-url',
   requirePermission('manage_resources'),

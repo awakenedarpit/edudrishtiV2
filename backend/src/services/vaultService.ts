@@ -834,6 +834,108 @@ export async function listResources(
   });
 }
 
+export async function getResourceById(
+  resourceId: string,
+  viewer?: AuthenticatedUser
+): Promise<
+  StudyResourceDto & {
+    document: {
+      id: string;
+      objectKey: string;
+      fileName: string;
+      fileSizeBytes: number;
+      fileSizeLabel: string;
+      approvalStatus: 'PENDING' | 'APPROVED' | 'REJECTED';
+      uploadDate: string;
+      uploadedBy: string;
+      uploadedById?: string;
+    };
+  }
+> {
+  const conditions: string[] = [];
+  const values: unknown[] = [];
+  buildVaultVisibilityConditions(viewer, 'manage_resources', conditions, values);
+  values.push(resourceId);
+  conditions.push(`rm.id = $${values.length}`);
+
+  const res = await query<{
+    id: string;
+    document_id: string;
+    title: string;
+    description: string;
+    resource_type: ResourceType;
+    branch: string;
+    semester: number;
+    subject: string;
+    subject_code: string;
+    subject_id: string | null;
+    object_key: string;
+    original_filename: string;
+    file_size_bytes: string | number;
+    approval_status: 'PENDING' | 'APPROVED' | 'REJECTED';
+    uploaded_by: string | null;
+    uploader_name: string | null;
+    upload_timestamp: Date | string;
+    created_at: Date | string;
+    updated_at: Date | string;
+  }>(
+    `SELECT rm.*, d.subject_id, d.object_key, d.original_filename, d.file_size_bytes,
+            d.approval_status, d.uploaded_by, d.upload_timestamp, u.name AS uploader_name
+     FROM study_resource_metadata rm
+     JOIN documents d ON d.id = rm.document_id
+     LEFT JOIN users u ON u.id = d.uploaded_by
+     WHERE ${conditions.join(' AND ')}
+     LIMIT 1`,
+    values
+  );
+
+  const r = res.rows[0];
+  if (!r) {
+    throw new NotFoundError('Study resource not found.');
+  }
+
+  const bytes = Number(r.file_size_bytes ?? 0);
+  const fileSizeLabel = formatFileSizeLabel(bytes);
+  const uploadDate = toIsoString(r.upload_timestamp) ?? new Date().toISOString();
+  const uploadedBy = r.uploader_name ?? 'Academic Administrator';
+
+  return {
+    id: r.id,
+    resourceId: r.id,
+    documentId: r.document_id,
+    title: r.title,
+    description: r.description,
+    resourceType: r.resource_type,
+    branch: r.branch,
+    semester: r.semester,
+    subjectId: r.subject_id ?? undefined,
+    subject: r.subject,
+    subjectCode: r.subject_code,
+    s3Key: r.object_key,
+    objectKey: r.object_key,
+    fileName: r.original_filename,
+    fileSizeBytes: bytes,
+    fileSizeLabel,
+    approvalStatus: r.approval_status,
+    uploadDate,
+    uploadedBy,
+    uploadedById: r.uploaded_by ?? undefined,
+    createdAt: toIsoString(r.created_at) ?? new Date().toISOString(),
+    updatedAt: toIsoString(r.updated_at) ?? new Date().toISOString(),
+    document: {
+      id: r.document_id,
+      objectKey: r.object_key,
+      fileName: r.original_filename,
+      fileSizeBytes: bytes,
+      fileSizeLabel,
+      approvalStatus: r.approval_status,
+      uploadDate,
+      uploadedBy,
+      uploadedById: r.uploaded_by ?? undefined,
+    },
+  };
+}
+
 export async function createResource(
   actor: AuthenticatedUser,
   payload: {

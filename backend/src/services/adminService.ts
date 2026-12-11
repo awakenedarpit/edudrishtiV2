@@ -132,6 +132,149 @@ async function syncCognitoStatusAndRole(params: {
   }
 }
 
+export async function listUsers(
+  actor: AuthenticatedUser,
+  filters: {
+    role?: UserRole;
+    status?: AccountStatus;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }
+): Promise<{ users: AuthenticatedUser[]; total: number }> {
+  const conditions: string[] = [];
+  const values: unknown[] = [];
+
+  if (actor.role === 'ADMIN') {
+    // Portal Admin may only list student accounts
+    if (filters.role && filters.role !== 'STUDENT') {
+      return { users: [], total: 0 };
+    }
+    conditions.push(`role = 'STUDENT'`);
+  } else if (filters.role) {
+    values.push(filters.role);
+    conditions.push(`role = $${values.length}`);
+  }
+
+  if (filters.status) {
+    values.push(filters.status);
+    conditions.push(`status = $${values.length}`);
+  }
+
+  if (filters.search) {
+    values.push(`%${filters.search}%`);
+    const idx = values.length;
+    conditions.push(
+      `(name ILIKE $${idx} OR email ILIKE $${idx} OR member_id ILIKE $${idx} OR COALESCE(branch, '') ILIKE $${idx})`
+    );
+  }
+
+  const whereSql =
+    conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const countRes = await query<{ count: string }>(
+    `SELECT COUNT(*)::TEXT AS count FROM users ${whereSql}`,
+    values
+  );
+  const total = Number.parseInt(countRes.rows[0]?.count || '0', 10);
+
+  const limit = filters.limit ?? 100;
+  const offset = filters.offset ?? 0;
+  const listValues = [...values, limit, offset];
+
+  const rowsRes = await query<DbUserRow>(
+    `SELECT ${PUBLIC_USER_COLUMNS}
+     FROM users
+     ${whereSql}
+     ORDER BY created_at DESC
+     LIMIT $${listValues.length - 1} OFFSET $${listValues.length}`,
+    listValues
+  );
+
+  return {
+    users: rowsRes.rows.map(mapDbUserToPublic),
+    total,
+  };
+}
+
+export async function getUserById(
+  actor: AuthenticatedUser,
+  userId: string
+): Promise<AuthenticatedUser> {
+  const res = await query<DbUserRow>(
+    `SELECT ${PUBLIC_USER_COLUMNS}
+     FROM users
+     WHERE id = $1
+     LIMIT 1`,
+    [userId]
+  );
+  const row = res.rows[0];
+  if (!row) {
+    throw new NotFoundError('User account not found.', 'NOT_FOUND');
+  }
+
+  if (actor.role === 'SUPER_ADMIN') {
+    return mapDbUserToPublic(row);
+  }
+
+  if (actor.role === 'ADMIN') {
+    if (row.role === 'STUDENT' || row.id === actor.id) {
+      return mapDbUserToPublic(row);
+    }
+    throw new ForbiddenError(
+      'Portal administrators can only view student accounts or their own profile.',
+      'FORBIDDEN'
+    );
+  }
+
+  // STUDENT
+  if (row.id === actor.id) {
+    return mapDbUserToPublic(row);
+  }
+  throw new ForbiddenError(
+    'You are only authorized to view your own user profile.',
+    'FORBIDDEN'
+  );
+}
+
+export async function updateUserStatus(
+  actor: AuthenticatedUser,
+  userId: string,
+  status: AccountStatus
+): Promise<{ user: AuthenticatedUser }> {
+  const targetRes = await query<{ id: string; role: UserRole }>(
+    `SELECT id, role FROM users WHERE id = $1 LIMIT 1`,
+    [userId]
+  );
+  const target = targetRes.rows[0];
+  if (!target) {
+    throw new NotFoundError('User account not found.', 'NOT_FOUND');
+  }
+
+  if (target.role === 'STUDENT') {
+    const result = await updateStudent({
+      actor,
+      userId,
+      payload: { status },
+    });
+    return { user: result.student };
+  }
+
+  // ADMIN or SUPER_ADMIN target
+  if (actor.role !== 'SUPER_ADMIN') {
+    throw new ForbiddenError(
+      'Only a SUPER_ADMIN can update administrator account status.',
+      'FORBIDDEN'
+    );
+  }
+
+  const result = await updateAdmin({
+    actor,
+    userId,
+    payload: { status },
+  });
+  return { user: result.admin };
+}
+
 export async function listStudents(filters: {
   branch?: string;
   semester?: number;

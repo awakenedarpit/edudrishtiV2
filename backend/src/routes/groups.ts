@@ -12,6 +12,7 @@ import {
   createJoinRequestSchema,
   deleteGroupQuerySchema,
   groupIdParamSchema,
+  groupMemberParamsSchema,
   joinRequestParamsSchema,
   listGroupsQuerySchema,
   reviewJoinRequestSchema,
@@ -53,6 +54,11 @@ router.get(
   '/:groupId/memberships',
   validateParams(groupIdParamSchema),
   groupsController.getGroupMembers
+);
+router.delete(
+  '/:groupId/members/:userId',
+  validateParams(groupMemberParamsSchema),
+  groupsController.deleteGroupMember
 );
 
 router.post('/', validateBody(createGroupSchema), groupsController.postGroup);

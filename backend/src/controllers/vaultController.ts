@@ -166,6 +166,20 @@ export async function getResources(
   }
 }
 
+export async function getResourceById(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const { id } = (req.validated?.params ?? req.params) as { id: string };
+    const resource = await vaultService.getResourceById(id, req.auth?.user);
+    sendSuccess(res, { resource, document: resource.document });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function postResourceUploadUrl(
   req: Request,
   res: Response,

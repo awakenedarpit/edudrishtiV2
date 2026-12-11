@@ -10,6 +10,11 @@ export const joinRequestParamsSchema = z.object({
   requestId: z.string().trim().min(1, 'requestId is required.'),
 });
 
+export const groupMemberParamsSchema = z.object({
+  groupId: z.string().trim().min(1, 'groupId is required.'),
+  userId: z.string().trim().min(1, 'userId is required.'),
+});
+
 export const groupScopeSchema = z.enum(['all', 'created', 'joined', 'my']);
 export const groupStatusSchema = z.enum(['ACTIVE', 'ARCHIVED']);
 export const groupStatusFilterSchema = z.enum(['ACTIVE', 'ARCHIVED', 'ALL']);

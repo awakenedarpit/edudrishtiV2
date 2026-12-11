@@ -41,7 +41,7 @@
       "DATABASE_URL": {
         "required": false,
         "sensitive": true,
-        "notes": "Development / Render-compatible fallback PostgreSQL connection URI passed via NoEcho CloudFormation parameter when DATABASE_SECRET_ARN is empty."
+        "notes": "Development fallback PostgreSQL connection URI passed via NoEcho CloudFormation parameter when DATABASE_SECRET_ARN is empty."
       },
       "DATABASE_SECRET_ARN": {
         "required": false,
@@ -135,6 +135,8 @@
       ],
       "authorizedRoutes": [
         { "method": "ANY", "path": "/api/v1/auth/{proxy+}" },
+        { "method": "GET", "path": "/api/v1/users" },
+        { "method": "POST", "path": "/api/v1/users" },
         { "method": "ANY", "path": "/api/v1/users/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/admin/{proxy+}" }
       ]
@@ -158,6 +160,9 @@
         { "method": "ANY", "path": "/api/v1/pyqs/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/resources" },
         { "method": "ANY", "path": "/api/v1/resources/{proxy+}" },
+        { "method": "GET", "path": "/api/v1/notes" },
+        { "method": "POST", "path": "/api/v1/notes" },
+        { "method": "ANY", "path": "/api/v1/notes/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/notes-pool" },
         { "method": "ANY", "path": "/api/v1/notes-pool/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/files" },
@@ -197,6 +202,9 @@
       "authorizedRoutes": [
         { "method": "ANY", "path": "/api/v1/learning-opportunities" },
         { "method": "ANY", "path": "/api/v1/learning-opportunities/{proxy+}" },
+        { "method": "GET", "path": "/api/v1/peer-matches" },
+        { "method": "POST", "path": "/api/v1/peer-matches" },
+        { "method": "ANY", "path": "/api/v1/peer-matches/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/peer/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/notifications" },
         { "method": "ANY", "path": "/api/v1/notifications/{proxy+}" },

@@ -89,8 +89,22 @@ router.post(
   peerConnectController.postMatch
 );
 router.get('/matches', peerConnectController.getMatches);
+router.get(
+  '/matches/:id',
+  validateParams(matchIdParamSchema),
+  peerConnectController.getMatchById
+);
 router.patch(
   '/matches/:id',
+  requireRole('STUDENT'),
+  validate({
+    params: matchIdParamSchema,
+    body: respondPeerMatchSchema,
+  }),
+  peerConnectController.patchMatch
+);
+router.patch(
+  '/matches/:id/status',
   requireRole('STUDENT'),
   validate({
     params: matchIdParamSchema,
