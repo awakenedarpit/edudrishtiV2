@@ -18,6 +18,7 @@ import type {
   CreateBranchPayload,
   CreateCollaborationSessionPayload,
   CreateGroupPayload,
+  CreateLearningOpportunityPayload,
   CreateNotesPoolPayload,
   CreatePYQPayload,
   CreatePeerMatchPayload,
@@ -31,16 +32,22 @@ import type {
   GroupJoinRequest,
   GroupMemberSummary,
   GroupStatus,
+  InterestedStudentItem,
   KnowledgeLevel,
+  LearningOpportunity,
   ListFilesQuery,
+  ListLearningOpportunitiesQuery,
   ListNotificationsQuery,
   MatchRecommendation,
   NotesPoolItem,
   NotificationItem,
   NotificationType,
+  OpportunityStatus,
+  OpportunityType,
   PYQPaper,
   PaginatedFilesResponse,
   PaginatedNotificationsResponse,
+  PaginatedOpportunitiesResponse,
   PeerAvailabilitySlot,
   PeerCollaboration,
   PeerCollaborationDetail,
@@ -59,9 +66,12 @@ import type {
   PresignedDownloadResponse,
   PresignedUploadResponse,
   PublicPeerProfile,
+  RecommendationBundle,
+  RecommendationType,
   RequestTutoringPayload,
   RespondCollaborationSessionPayload,
   SemesterItem,
+  StructuredLearnTopic,
   StudentAccount,
   StudentDashboardSummary,
   StudentProfileSelfUpdatePayload,
@@ -69,13 +79,16 @@ import type {
   StudyMode,
   StudyResource,
   SubjectItem,
+  SubjectTopicItem,
   SubmitCollaborationFeedbackPayload,
   TeachTopicEntry,
+  TeachingOpportunityFeed,
   TutorProfile,
   TutoringRequest,
   TutoringRequestStatus,
   UpdateAdminAccountPayload,
   UpdateGroupPayload,
+  UpdateLearningOpportunityPayload,
   UpdateStudentAccountPayload,
   UpsertPeerProfilePayload,
   UserRole,
@@ -837,6 +850,7 @@ function mapRawAvailabilitySlot(raw: Record<string, unknown>): PeerAvailabilityS
 }
 
 function mapRawTeachTopicEntry(raw: Record<string, unknown>): TeachTopicEntry {
+  const rawTopicIds = raw.topicIds ?? raw.topic_ids;
   return {
     subjectId: raw.subjectId
       ? String(raw.subjectId)
@@ -849,6 +863,7 @@ function mapRawTeachTopicEntry(raw: Record<string, unknown>): TeachTopicEntry {
         ? String(raw.subject_code)
         : undefined,
     subjectName: String(raw.subjectName ?? raw.subject_name ?? ''),
+    topicIds: Array.isArray(rawTopicIds) ? rawTopicIds.map(String) : undefined,
     topics: Array.isArray(raw.topics) ? raw.topics.map(String) : [],
     relatedTopics: Array.isArray(raw.relatedTopics ?? raw.related_topics)
       ? ((raw.relatedTopics ?? raw.related_topics) as unknown[]).map(String)
@@ -861,9 +876,233 @@ function mapRawTeachTopicEntry(raw: Record<string, unknown>): TeachTopicEntry {
   };
 }
 
+function mapRawStructuredLearnTopic(
+  raw: Record<string, unknown>
+): StructuredLearnTopic {
+  const rawTopicIds = raw.topicIds ?? raw.topic_ids;
+  return {
+    subjectId: raw.subjectId
+      ? String(raw.subjectId)
+      : raw.subject_id
+        ? String(raw.subject_id)
+        : undefined,
+    subjectCode: raw.subjectCode
+      ? String(raw.subjectCode)
+      : raw.subject_code
+        ? String(raw.subject_code)
+        : undefined,
+    subjectName: String(raw.subjectName ?? raw.subject_name ?? ''),
+    topicIds: Array.isArray(rawTopicIds) ? rawTopicIds.map(String) : undefined,
+    topics: Array.isArray(raw.topics) ? raw.topics.map(String) : [],
+  };
+}
+
+function normalizeOpportunityType(raw: unknown): OpportunityType {
+  const upper = String(raw ?? 'LOOKING_TO_LEARN').trim().toUpperCase();
+  if (upper === 'AVAILABLE_TO_TEACH') return 'AVAILABLE_TO_TEACH';
+  if (upper === 'MUTUAL_LEARNING') return 'MUTUAL_LEARNING';
+  return 'LOOKING_TO_LEARN';
+}
+
+function normalizeOpportunityStatus(raw: unknown): OpportunityStatus {
+  const upper = String(raw ?? 'ACTIVE').trim().toUpperCase();
+  if (
+    upper === 'DRAFT' ||
+    upper === 'ACTIVE' ||
+    upper === 'PAUSED' ||
+    upper === 'FULFILLED' ||
+    upper === 'EXPIRED' ||
+    upper === 'CANCELLED'
+  ) {
+    return upper;
+  }
+  return 'ACTIVE';
+}
+
+function normalizeRecommendationType(raw: unknown): RecommendationType | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'DIRECT') return 'DIRECT';
+  if (upper === 'RECIPROCAL') return 'RECIPROCAL';
+  return undefined;
+}
+
+function mapRawSubjectTopic(raw: Record<string, unknown>): SubjectTopicItem {
+  return {
+    id: String(raw.id ?? ''),
+    subjectId: String(raw.subjectId ?? raw.subject_id ?? ''),
+    slug: String(raw.slug ?? ''),
+    name: String(raw.name ?? ''),
+    clusterKey:
+      raw.clusterKey != null
+        ? String(raw.clusterKey)
+        : raw.cluster_key != null
+          ? String(raw.cluster_key)
+          : undefined,
+    aliases: Array.isArray(raw.aliases) ? raw.aliases.map(String) : [],
+  };
+}
+
+function mapRawLearningOpportunity(
+  raw: Record<string, unknown>
+): LearningOpportunity {
+  const rawSlots = raw.availabilitySlots ?? raw.availability_slots;
+  const maxCollabsRaw = raw.maxCollaborations ?? raw.max_collaborations;
+  const activeCountRaw =
+    raw.activeCollaborationsCount ?? raw.active_collaborations_count ?? 0;
+
+  return {
+    id: String(raw.id ?? ''),
+    studentId: String(raw.studentId ?? raw.student_id ?? ''),
+    studentDisplayName:
+      raw.studentDisplayName != null
+        ? String(raw.studentDisplayName)
+        : raw.student_display_name != null
+          ? String(raw.student_display_name)
+          : raw.displayName != null
+            ? String(raw.displayName)
+            : undefined,
+    branch: raw.branch != null ? String(raw.branch) : undefined,
+    semester:
+      typeof raw.semester === 'number'
+        ? raw.semester
+        : raw.semester != null
+          ? Number(raw.semester) || undefined
+          : undefined,
+    opportunityType: normalizeOpportunityType(
+      raw.opportunityType ?? raw.opportunity_type
+    ),
+    subjectId:
+      raw.subjectId != null
+        ? String(raw.subjectId)
+        : raw.subject_id != null
+          ? String(raw.subject_id)
+          : null,
+    subjectName: String(raw.subjectName ?? raw.subject_name ?? ''),
+    subjectCode:
+      raw.subjectCode != null
+        ? String(raw.subjectCode)
+        : raw.subject_code != null
+          ? String(raw.subject_code)
+          : null,
+    topicIds: Array.isArray(raw.topicIds ?? raw.topic_ids)
+      ? ((raw.topicIds ?? raw.topic_ids) as unknown[]).map(String)
+      : [],
+    selectedTopics: Array.isArray(raw.selectedTopics ?? raw.selected_topics)
+      ? ((raw.selectedTopics ?? raw.selected_topics) as unknown[]).map(String)
+      : [],
+    reverseSubjectId:
+      raw.reverseSubjectId != null
+        ? String(raw.reverseSubjectId)
+        : raw.reverse_subject_id != null
+          ? String(raw.reverse_subject_id)
+          : null,
+    reverseSubjectName:
+      raw.reverseSubjectName != null
+        ? String(raw.reverseSubjectName)
+        : raw.reverse_subject_name != null
+          ? String(raw.reverse_subject_name)
+          : null,
+    reverseSubjectCode:
+      raw.reverseSubjectCode != null
+        ? String(raw.reverseSubjectCode)
+        : raw.reverse_subject_code != null
+          ? String(raw.reverse_subject_code)
+          : null,
+    reverseTopicIds: Array.isArray(raw.reverseTopicIds ?? raw.reverse_topic_ids)
+      ? ((raw.reverseTopicIds ?? raw.reverse_topic_ids) as unknown[]).map(String)
+      : [],
+    reverseTopics: Array.isArray(raw.reverseTopics ?? raw.reverse_topics)
+      ? ((raw.reverseTopics ?? raw.reverse_topics) as unknown[]).map(String)
+      : [],
+    learningGoal: String(
+      raw.learningGoal ?? raw.learning_goal ?? 'Conceptual understanding'
+    ),
+    currentKnowledgeLevel: normalizeKnowledgeLevel(
+      raw.currentKnowledgeLevel ?? raw.current_knowledge_level
+    ),
+    expertiseLevel:
+      raw.expertiseLevel != null || raw.expertise_level != null
+        ? normalizeKnowledgeLevel(raw.expertiseLevel ?? raw.expertise_level)
+        : null,
+    teachingCapabilities: Array.isArray(
+      raw.teachingCapabilities ?? raw.teaching_capabilities
+    )
+      ? ((raw.teachingCapabilities ?? raw.teaching_capabilities) as unknown[]).map(
+          String
+        )
+      : [],
+    preferredLearningMethods: Array.isArray(
+      raw.preferredLearningMethods ?? raw.preferred_learning_methods
+    )
+      ? ((raw.preferredLearningMethods ??
+          raw.preferred_learning_methods) as unknown[]).map(String)
+      : [],
+    languages: Array.isArray(raw.languages)
+      ? raw.languages.map(String)
+      : ['English'],
+    learningFormat: String(
+      raw.learningFormat ?? raw.learning_format ?? 'Online'
+    ),
+    mandatoryFormat: Boolean(
+      raw.mandatoryFormat ?? raw.mandatory_format ?? true
+    ),
+    availabilitySlots: Array.isArray(rawSlots)
+      ? rawSlots
+          .filter((item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object')
+          )
+          .map(mapRawAvailabilitySlot)
+      : [],
+    sessionDurationMinutes: Number(
+      raw.sessionDurationMinutes ?? raw.session_duration_minutes ?? 60
+    ),
+    description: String(raw.description ?? ''),
+    discoverable:
+      typeof raw.discoverable === 'boolean' ? raw.discoverable : true,
+    maxCollaborations:
+      typeof maxCollabsRaw === 'number'
+        ? maxCollabsRaw
+        : maxCollabsRaw === null
+          ? null
+          : maxCollabsRaw != null
+            ? Number(maxCollabsRaw) || null
+            : null,
+    activeCollaborationsCount: Number(activeCountRaw) || 0,
+    status: normalizeOpportunityStatus(raw.status),
+    expiresAt:
+      raw.expiresAt != null
+        ? String(raw.expiresAt)
+        : raw.expires_at != null
+          ? String(raw.expires_at)
+          : null,
+    legacyLearningRequestId:
+      raw.legacyLearningRequestId != null
+        ? String(raw.legacyLearningRequestId)
+        : raw.legacy_learning_request_id != null
+          ? String(raw.legacy_learning_request_id)
+          : null,
+    createdAt: String(
+      raw.createdAt ?? raw.created_at ?? new Date().toISOString()
+    ),
+    updatedAt: raw.updatedAt
+      ? String(raw.updatedAt)
+      : raw.updated_at
+        ? String(raw.updated_at)
+        : undefined,
+  };
+}
+
 function mapRawPeerProfile(raw: Record<string, unknown>): PeerConnectProfile {
   const rawTeach = raw.teachTopics ?? raw.teach_topics;
+  const rawLearnStructured =
+    raw.learnTopicsStructured ?? raw.learn_topics_structured;
   const rawSlots = raw.availabilitySlots ?? raw.availability_slots;
+  const maxActiveRaw =
+    raw.maxActiveCollaborations ?? raw.max_active_collaborations;
+  const activeCountRaw =
+    raw.activeCollaborationsCount ?? raw.active_collaborations_count;
+
   return {
     id: raw.id ? String(raw.id) : undefined,
     userId: String(raw.userId ?? raw.user_id ?? ''),
@@ -896,6 +1135,13 @@ function mapRawPeerProfile(raw: Record<string, unknown>): PeerConnectProfile {
     learnTopics: Array.isArray(raw.learnTopics ?? raw.learn_topics)
       ? ((raw.learnTopics ?? raw.learn_topics) as unknown[]).map(String)
       : [],
+    learnTopicsStructured: Array.isArray(rawLearnStructured)
+      ? rawLearnStructured
+          .filter((item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object')
+          )
+          .map(mapRawStructuredLearnTopic)
+      : undefined,
     subjects: Array.isArray(raw.subjects) ? raw.subjects.map(String) : undefined,
     skills: Array.isArray(raw.skills) ? raw.skills.map(String) : undefined,
     currentKnowledgeLevel: normalizeKnowledgeLevel(
@@ -919,6 +1165,24 @@ function mapRawPeerProfile(raw: Record<string, unknown>): PeerConnectProfile {
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
           .map(mapRawAvailabilitySlot)
       : [],
+    maxActiveCollaborations:
+      typeof maxActiveRaw === 'number'
+        ? maxActiveRaw
+        : maxActiveRaw === null
+          ? null
+          : undefined,
+    activeCollaborationsCount:
+      typeof activeCountRaw === 'number'
+        ? activeCountRaw
+        : activeCountRaw != null
+          ? Number(activeCountRaw) || 0
+          : undefined,
+    hourlyNote:
+      raw.hourlyNote != null
+        ? String(raw.hourlyNote)
+        : raw.hourly_note != null
+          ? String(raw.hourly_note)
+          : undefined,
     reliabilityScore:
       typeof raw.reliabilityScore === 'number'
         ? raw.reliabilityScore
@@ -955,6 +1219,12 @@ function mapRawPeerLearningRequest(
   return {
     id: String(raw.id ?? ''),
     requesterId: String(raw.requesterId ?? raw.requester_id ?? ''),
+    opportunityId:
+      raw.opportunityId != null
+        ? String(raw.opportunityId)
+        : raw.opportunity_id != null
+          ? String(raw.opportunity_id)
+          : undefined,
     subjectId:
       raw.subjectId != null
         ? String(raw.subjectId)
@@ -968,6 +1238,9 @@ function mapRawPeerLearningRequest(
         : raw.subject_code != null
           ? String(raw.subject_code)
           : null,
+    topicIds: Array.isArray(raw.topicIds ?? raw.topic_ids)
+      ? ((raw.topicIds ?? raw.topic_ids) as unknown[]).map(String)
+      : undefined,
     selectedTopics: Array.isArray(raw.selectedTopics ?? raw.selected_topics)
       ? ((raw.selectedTopics ?? raw.selected_topics) as unknown[]).map(String)
       : [],
@@ -1022,6 +1295,38 @@ function mapRawPeerRecommendation(
   raw: Record<string, unknown>
 ): PeerRecommendationItem {
   const score = Number(raw.score ?? raw.compatibilityScore ?? raw.compatibility_score ?? 0);
+  const rawReciprocal =
+    raw.reciprocalSummary ?? raw.reciprocal_summary;
+  const reciprocalSummary =
+    rawReciprocal && typeof rawReciprocal === 'object'
+      ? {
+          theyTeachYou: Array.isArray(
+            (rawReciprocal as Record<string, unknown>).theyTeachYou ??
+              (rawReciprocal as Record<string, unknown>).they_teach_you
+          )
+            ? (
+                ((rawReciprocal as Record<string, unknown>).theyTeachYou ??
+                  (rawReciprocal as Record<string, unknown>).they_teach_you) as unknown[]
+              ).map(String)
+            : [],
+          youTeachThem: Array.isArray(
+            (rawReciprocal as Record<string, unknown>).youTeachThem ??
+              (rawReciprocal as Record<string, unknown>).you_teach_them
+          )
+            ? (
+                ((rawReciprocal as Record<string, unknown>).youTeachThem ??
+                  (rawReciprocal as Record<string, unknown>).you_teach_them) as unknown[]
+              ).map(String)
+            : [],
+        }
+      : undefined;
+
+  const forwardRaw = raw.forwardScore ?? raw.forward_score;
+  const reverseRaw = raw.reverseScore ?? raw.reverse_score;
+  const targetOppRaw = raw.targetOpportunityId ?? raw.target_opportunity_id;
+  const canTeachRaw = raw.candidateCanTeach ?? raw.candidate_can_teach;
+  const wantsLearnRaw = raw.candidateWantsToLearn ?? raw.candidate_wants_to_learn;
+
   return {
     candidateId: String(
       raw.candidateId ?? raw.candidate_id ?? raw.matchedStudentId ?? raw.studentId ?? ''
@@ -1077,6 +1382,228 @@ function mapRawPeerRecommendation(
       : raw.existing_match_id
         ? String(raw.existing_match_id)
         : null,
+    targetOpportunityId: targetOppRaw != null ? String(targetOppRaw) : undefined,
+    recommendationType: normalizeRecommendationType(
+      raw.recommendationType ?? raw.recommendation_type
+    ),
+    forwardScore: typeof forwardRaw === 'number' ? forwardRaw : undefined,
+    reverseScore: typeof reverseRaw === 'number' ? reverseRaw : undefined,
+    reciprocalSummary,
+    candidateCanTeach: Array.isArray(canTeachRaw)
+      ? canTeachRaw.map(String)
+      : undefined,
+    candidateWantsToLearn: Array.isArray(wantsLearnRaw)
+      ? wantsLearnRaw.map(String)
+      : undefined,
+  };
+}
+
+function mapRawRecommendationBundle(
+  raw: unknown,
+  fallbackIds: { opportunityId?: string; requestId?: string } = {}
+): RecommendationBundle {
+  if (Array.isArray(raw)) {
+    const recommendations = raw.map((item) =>
+      mapRawPeerRecommendation(item as Record<string, unknown>)
+    );
+    return {
+      ...(fallbackIds.opportunityId
+        ? { opportunityId: fallbackIds.opportunityId }
+        : {}),
+      ...(fallbackIds.requestId ? { requestId: fallbackIds.requestId } : {}),
+      directRecommendations: recommendations.filter(
+        (item) => item.recommendationType !== 'RECIPROCAL'
+      ),
+      reciprocalRecommendations: recommendations.filter(
+        (item) => item.recommendationType === 'RECIPROCAL'
+      ),
+      recommendations,
+    };
+  }
+
+  const obj =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawAll = Array.isArray(obj.recommendations)
+    ? obj.recommendations
+    : Array.isArray(obj.items)
+      ? obj.items
+      : null;
+  const rawDirect = Array.isArray(obj.directRecommendations)
+    ? obj.directRecommendations
+    : null;
+  const rawReciprocal = Array.isArray(obj.reciprocalRecommendations)
+    ? obj.reciprocalRecommendations
+    : null;
+
+  const mappedAll = rawAll
+    ? rawAll.map((item) =>
+        mapRawPeerRecommendation(item as Record<string, unknown>)
+      )
+    : [];
+  const directRecommendations = rawDirect
+    ? rawDirect.map((item) =>
+        mapRawPeerRecommendation(item as Record<string, unknown>)
+      )
+    : mappedAll.filter((item) => item.recommendationType !== 'RECIPROCAL');
+  const reciprocalRecommendations = rawReciprocal
+    ? rawReciprocal.map((item) =>
+        mapRawPeerRecommendation(item as Record<string, unknown>)
+      )
+    : mappedAll.filter((item) => item.recommendationType === 'RECIPROCAL');
+  const recommendations =
+    mappedAll.length > 0
+      ? mappedAll
+      : [...directRecommendations, ...reciprocalRecommendations];
+
+  const oppId =
+    obj.opportunityId != null
+      ? String(obj.opportunityId)
+      : obj.opportunity_id != null
+        ? String(obj.opportunity_id)
+        : fallbackIds.opportunityId;
+  const reqId =
+    obj.requestId != null
+      ? String(obj.requestId)
+      : obj.request_id != null
+        ? String(obj.request_id)
+        : fallbackIds.requestId;
+
+  return {
+    ...(oppId ? { opportunityId: oppId } : {}),
+    ...(reqId ? { requestId: reqId } : {}),
+    directRecommendations,
+    reciprocalRecommendations,
+    recommendations,
+  };
+}
+
+function mapRawInterestedStudent(
+  raw: Record<string, unknown>
+): InterestedStudentItem {
+  const scoreRaw = raw.score ?? raw.compatibilityScore ?? raw.compatibility_score;
+  const score =
+    typeof scoreRaw === 'number' && !Number.isNaN(scoreRaw)
+      ? scoreRaw
+      : undefined;
+  const studentId = String(
+    raw.studentId ?? raw.student_id ?? raw.requesterId ?? raw.requester_id ?? ''
+  );
+  const opportunityId =
+    raw.opportunityId != null
+      ? String(raw.opportunityId)
+      : raw.opportunity_id != null
+        ? String(raw.opportunity_id)
+        : raw.learningRequestId != null
+          ? String(raw.learningRequestId)
+          : undefined;
+  const matchId =
+    raw.matchId != null
+      ? String(raw.matchId)
+      : raw.match_id != null
+        ? String(raw.match_id)
+        : undefined;
+  const matchStatusRaw = raw.matchStatus ?? raw.match_status;
+
+  return {
+    id: String(raw.id ?? matchId ?? opportunityId ?? studentId),
+    studentId,
+    displayName: String(
+      raw.displayName ??
+        raw.display_name ??
+        raw.studentDisplayName ??
+        raw.student_display_name ??
+        raw.peerDisplayName ??
+        raw.requesterName ??
+        'Peer Student'
+    ),
+    branch: raw.branch
+      ? String(raw.branch)
+      : raw.peerBranch
+        ? String(raw.peerBranch)
+        : undefined,
+    semester:
+      typeof raw.semester === 'number'
+        ? raw.semester
+        : raw.peerSemester != null
+          ? Number(raw.peerSemester) || undefined
+          : undefined,
+    opportunityId,
+    targetOpportunityId:
+      raw.targetOpportunityId != null
+        ? String(raw.targetOpportunityId)
+        : raw.target_opportunity_id != null
+          ? String(raw.target_opportunity_id)
+          : undefined,
+    opportunityType:
+      raw.opportunityType != null || raw.opportunity_type != null
+        ? normalizeOpportunityType(raw.opportunityType ?? raw.opportunity_type)
+        : undefined,
+    subjectId:
+      raw.subjectId != null
+        ? String(raw.subjectId)
+        : raw.subject_id != null
+          ? String(raw.subject_id)
+          : null,
+    subjectName:
+      raw.subjectName != null
+        ? String(raw.subjectName)
+        : raw.subject_name != null
+          ? String(raw.subject_name)
+          : undefined,
+    subjectCode:
+      raw.subjectCode != null
+        ? String(raw.subjectCode)
+        : raw.subject_code != null
+          ? String(raw.subject_code)
+          : null,
+    selectedTopics: Array.isArray(
+      raw.selectedTopics ?? raw.selected_topics ?? raw.topics
+    )
+      ? ((raw.selectedTopics ?? raw.selected_topics ?? raw.topics) as unknown[]).map(
+          String
+        )
+      : [],
+    topicIds: Array.isArray(raw.topicIds ?? raw.topic_ids)
+      ? ((raw.topicIds ?? raw.topic_ids) as unknown[]).map(String)
+      : [],
+    learningGoal:
+      raw.learningGoal != null
+        ? String(raw.learningGoal)
+        : raw.learning_goal != null
+          ? String(raw.learning_goal)
+          : undefined,
+    learningFormat:
+      raw.learningFormat != null
+        ? String(raw.learningFormat)
+        : raw.learning_format != null
+          ? String(raw.learning_format)
+          : undefined,
+    score,
+    band:
+      score !== undefined
+        ? normalizeCompatibilityBand(
+            raw.band ?? raw.compatibilityBand ?? raw.compatibility_band,
+            score
+          )
+        : undefined,
+    reasons: Array.isArray(raw.reasons ?? raw.explanationReasons)
+      ? ((raw.reasons ?? raw.explanationReasons) as unknown[]).map(String)
+      : undefined,
+    matchedTopics: Array.isArray(raw.matchedTopics ?? raw.matched_topics)
+      ? ((raw.matchedTopics ?? raw.matched_topics) as unknown[]).map(String)
+      : undefined,
+    matchId,
+    matchStatus: matchStatusRaw
+      ? normalizePeerMatchStatus(matchStatusRaw)
+      : null,
+    note: raw.note != null ? String(raw.note) : undefined,
+    source: raw.source != null ? String(raw.source) : undefined,
+    createdAt:
+      raw.createdAt != null
+        ? String(raw.createdAt)
+        : raw.created_at != null
+          ? String(raw.created_at)
+          : undefined,
   };
 }
 
@@ -1157,9 +1684,24 @@ function mapRawPeerMatchRequest(raw: Record<string, unknown>): PeerMatchRequest 
     id: String(raw.id ?? ''),
     requesterId: String(raw.requesterId ?? raw.requester_id ?? ''),
     candidateId: String(raw.candidateId ?? raw.candidate_id ?? ''),
-    learningRequestId: String(
-      raw.learningRequestId ?? raw.learning_request_id ?? ''
-    ),
+    learningRequestId:
+      raw.learningRequestId != null
+        ? String(raw.learningRequestId)
+        : raw.learning_request_id != null
+          ? String(raw.learning_request_id)
+          : undefined,
+    opportunityId:
+      raw.opportunityId != null
+        ? String(raw.opportunityId)
+        : raw.opportunity_id != null
+          ? String(raw.opportunity_id)
+          : undefined,
+    targetOpportunityId:
+      raw.targetOpportunityId != null
+        ? String(raw.targetOpportunityId)
+        : raw.target_opportunity_id != null
+          ? String(raw.target_opportunity_id)
+          : undefined,
     direction,
     peerId: raw.peerId ? String(raw.peerId) : raw.peer_id ? String(raw.peer_id) : undefined,
     peerDisplayName: String(
@@ -1408,6 +1950,21 @@ function mapRawPeerCollaboration(
         : raw.learning_request_id != null
           ? String(raw.learning_request_id)
           : undefined,
+    opportunityId:
+      raw.opportunityId != null
+        ? String(raw.opportunityId)
+        : raw.opportunity_id != null
+          ? String(raw.opportunity_id)
+          : undefined,
+    targetOpportunityId:
+      raw.targetOpportunityId != null
+        ? String(raw.targetOpportunityId)
+        : raw.target_opportunity_id != null
+          ? String(raw.target_opportunity_id)
+          : undefined,
+    collaborationMode: normalizeRecommendationType(
+      raw.collaborationMode ?? raw.collaboration_mode
+    ),
     requesterId: String(raw.requesterId ?? raw.requester_id ?? ''),
     candidateId: String(raw.candidateId ?? raw.candidate_id ?? ''),
     peerId: raw.peerId
@@ -3412,19 +3969,244 @@ export const apiClient = {
     return mapRawPeerLearningRequest(raw);
   },
 
-  async getPeerRecommendations(
-    requestId: string,
+  // Unified Learning Opportunities (/api/v1/learning-opportunities/*)
+  async listSubjectTopics(
+    subjectId?: string,
     idToken?: string
-  ): Promise<PeerRecommendationItem[]> {
+  ): Promise<SubjectTopicItem[]> {
+    const qs = buildQuery({ subjectId });
+    const res = await request<
+      | Record<string, unknown>[]
+      | { topics?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
+    >(`/learning-opportunities/topics${qs}`, { idToken });
+    const list = Array.isArray(res) ? res : res.topics ?? res.items ?? [];
+    return list.map(mapRawSubjectTopic);
+  },
+
+  async listLearningOpportunities(
+    query?: ListLearningOpportunitiesQuery,
+    idToken?: string
+  ): Promise<PaginatedOpportunitiesResponse> {
+    const qs = buildQuery({
+      type: query?.type,
+      status: query?.status,
+      mine: query?.mine,
+      subjectId: query?.subjectId,
+      topic: query?.topic,
+      search: query?.search,
+      page: query?.page,
+      limit: query?.limit,
+    });
     const res = await request<
       | Record<string, unknown>[]
       | {
+          items?: Record<string, unknown>[];
+          opportunities?: Record<string, unknown>[];
+          pagination?: {
+            page?: number;
+            limit?: number;
+            total?: number;
+            totalPages?: number;
+          };
+        }
+    >(`/learning-opportunities${qs}`, { idToken });
+
+    if (Array.isArray(res)) {
+      const items = res.map(mapRawLearningOpportunity);
+      const limit = query?.limit ?? 20;
+      const total = items.length;
+      return {
+        items,
+        pagination: {
+          page: query?.page ?? 1,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / Math.max(1, limit))),
+        },
+      };
+    }
+
+    const rawList = Array.isArray(res.items)
+      ? res.items
+      : Array.isArray(res.opportunities)
+        ? res.opportunities
+        : [];
+    const items = rawList.map(mapRawLearningOpportunity);
+    const page = Number(res.pagination?.page ?? query?.page ?? 1) || 1;
+    const limit = Number(res.pagination?.limit ?? query?.limit ?? 20) || 20;
+    const total = Number(res.pagination?.total ?? items.length);
+    const totalPages =
+      Number(
+        res.pagination?.totalPages ??
+          Math.max(1, Math.ceil(total / Math.max(1, limit)))
+      ) || 1;
+
+    return {
+      items,
+      pagination: { page, limit, total, totalPages },
+    };
+  },
+
+  async getLearningOpportunity(
+    id: string,
+    idToken?: string
+  ): Promise<LearningOpportunity> {
+    const res = await request<
+      Record<string, unknown> | { opportunity: Record<string, unknown> }
+    >(`/learning-opportunities/${encodeURIComponent(id)}`, { idToken });
+    const raw =
+      res && typeof res === 'object' && 'opportunity' in res && res.opportunity
+        ? (res.opportunity as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawLearningOpportunity(raw);
+  },
+
+  async createLearningOpportunity(
+    payload: CreateLearningOpportunityPayload,
+    idToken?: string
+  ): Promise<{
+    opportunity: LearningOpportunity;
+    recommendations: PeerRecommendationItem[];
+    directRecommendations: PeerRecommendationItem[];
+    reciprocalRecommendations: PeerRecommendationItem[];
+  }> {
+    const res = await request<
+      Record<string, unknown> & {
+        opportunity?: Record<string, unknown>;
+        recommendations?: Record<string, unknown>[];
+        directRecommendations?: Record<string, unknown>[];
+        reciprocalRecommendations?: Record<string, unknown>[];
+      }
+    >('/learning-opportunities', {
+      method: 'POST',
+      body: payload,
+      idToken,
+    });
+    const rawOpp =
+      res && typeof res === 'object' && res.opportunity
+        ? res.opportunity
+        : res;
+    const opportunity = mapRawLearningOpportunity(rawOpp);
+    const bundle = mapRawRecommendationBundle(res, {
+      opportunityId: opportunity.id,
+    });
+    return {
+      opportunity,
+      recommendations: bundle.recommendations,
+      directRecommendations: bundle.directRecommendations,
+      reciprocalRecommendations: bundle.reciprocalRecommendations,
+    };
+  },
+
+  async updateLearningOpportunity(
+    id: string,
+    payload: UpdateLearningOpportunityPayload,
+    idToken?: string
+  ): Promise<LearningOpportunity> {
+    const res = await request<
+      Record<string, unknown> | { opportunity: Record<string, unknown> }
+    >(`/learning-opportunities/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: payload,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'opportunity' in res && res.opportunity
+        ? (res.opportunity as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawLearningOpportunity(raw);
+  },
+
+  async updateLearningOpportunityStatus(
+    id: string,
+    status: OpportunityStatus,
+    confirmed?: boolean,
+    idToken?: string
+  ): Promise<LearningOpportunity> {
+    const body: { status: OpportunityStatus; confirmed?: boolean } = { status };
+    if (confirmed !== undefined) {
+      body.confirmed = confirmed;
+    }
+    const res = await request<
+      Record<string, unknown> | { opportunity: Record<string, unknown> }
+    >(`/learning-opportunities/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'opportunity' in res && res.opportunity
+        ? (res.opportunity as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawLearningOpportunity(raw);
+  },
+
+  async getOpportunityRecommendations(
+    opportunityId: string,
+    idToken?: string
+  ): Promise<RecommendationBundle> {
+    const res = await request<
+      | Record<string, unknown>[]
+      | {
+          opportunityId?: string;
+          requestId?: string;
+          directRecommendations?: Record<string, unknown>[];
+          reciprocalRecommendations?: Record<string, unknown>[];
+          recommendations?: Record<string, unknown>[];
+          items?: Record<string, unknown>[];
+        }
+    >(`/learning-opportunities/${encodeURIComponent(opportunityId)}/recommendations`, {
+      idToken,
+    });
+    return mapRawRecommendationBundle(res, { opportunityId });
+  },
+
+  async listTeachingOpportunities(
+    idToken?: string
+  ): Promise<TeachingOpportunityFeed> {
+    const res = await request<{
+      opportunities?: Record<string, unknown>[];
+      myOpportunities?: Record<string, unknown>[];
+      interestedStudents?: Record<string, unknown>[];
+    }>('/peer/teaching-opportunities', { idToken });
+
+    return {
+      opportunities: Array.isArray(res.opportunities)
+        ? res.opportunities.map(mapRawLearningOpportunity)
+        : [],
+      myOpportunities: Array.isArray(res.myOpportunities)
+        ? res.myOpportunities.map(mapRawLearningOpportunity)
+        : [],
+      interestedStudents: Array.isArray(res.interestedStudents)
+        ? res.interestedStudents.map(mapRawInterestedStudent)
+        : [],
+    };
+  },
+
+  async getPeerRecommendationsBundle(
+    requestId: string,
+    idToken?: string
+  ): Promise<RecommendationBundle> {
+    const res = await request<
+      | Record<string, unknown>[]
+      | {
+          opportunityId?: string;
+          requestId?: string;
+          directRecommendations?: Record<string, unknown>[];
+          reciprocalRecommendations?: Record<string, unknown>[];
           recommendations?: Record<string, unknown>[];
           items?: Record<string, unknown>[];
         }
     >(`/peer/recommendations/${encodeURIComponent(requestId)}`, { idToken });
-    const list = Array.isArray(res) ? res : res.recommendations ?? res.items ?? [];
-    return list.map(mapRawPeerRecommendation);
+    return mapRawRecommendationBundle(res, { requestId });
+  },
+
+  async getPeerRecommendations(
+    requestId: string,
+    idToken?: string
+  ): Promise<PeerRecommendationItem[]> {
+    const bundle = await this.getPeerRecommendationsBundle(requestId, idToken);
+    return bundle.recommendations;
   },
 
   async getPublicPeerProfile(
@@ -3445,11 +4227,27 @@ export const apiClient = {
     payload: CreatePeerMatchPayload,
     idToken?: string
   ): Promise<PeerMatchRequest> {
+    const body: Record<string, unknown> = {
+      candidateId: payload.candidateId,
+    };
+    if (payload.opportunityId) {
+      body.opportunityId = payload.opportunityId;
+    }
+    if (payload.targetOpportunityId) {
+      body.targetOpportunityId = payload.targetOpportunityId;
+    }
+    if (payload.learningRequestId) {
+      body.learningRequestId = payload.learningRequestId;
+    }
+    if (payload.note !== undefined) {
+      body.note = payload.note;
+    }
+
     const res = await request<
       Record<string, unknown> | { match: Record<string, unknown> }
     >('/peer/matches', {
       method: 'POST',
-      body: payload,
+      body,
       idToken,
     });
     const raw =

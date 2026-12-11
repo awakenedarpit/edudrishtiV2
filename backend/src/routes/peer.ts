@@ -77,6 +77,11 @@ router.get(
   peerConnectController.getRecommendations
 );
 
+router.get(
+  '/teaching-opportunities',
+  peerConnectController.getTeachingOpportunities
+);
+
 router.post(
   '/matches',
   requireRole('STUDENT'),

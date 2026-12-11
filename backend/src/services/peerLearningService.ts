@@ -235,6 +235,86 @@ export async function upsertTutorProfile(
       actor.id,
     ]);
 
+    // Sync unified AVAILABLE_TO_TEACH opportunity row so /api/v1/tutors stays
+    // integrated with the shared matching engine & discovery feed.
+    const tutorOppId = `opp-tutor-${actor.id}`;
+    const existingTutorOpp = await client.query<{ id: string }>(
+      `SELECT id FROM learning_opportunities WHERE id = $1 LIMIT 1`,
+      [tutorOppId]
+    );
+    const primarySubject = payload.subjects[0]?.trim() ?? '';
+    if (primarySubject) {
+      const subMatchRes = await client.query<{ id: string; code: string; name: string }>(
+        `SELECT id, code, name
+         FROM subjects
+         WHERE LOWER(name) = LOWER($1) OR LOWER(code) = LOWER($1)
+         LIMIT 1`,
+        [primarySubject]
+      );
+      const matchedSubject = subMatchRes.rows[0];
+      const oppStatus = isAvailable ? 'ACTIVE' : 'PAUSED';
+
+      if (existingTutorOpp.rows[0]) {
+        await client.query(
+          `UPDATE learning_opportunities
+           SET subject_id = $2,
+               subject_name = $3,
+               subject_code = $4,
+               selected_topics = $5,
+               teaching_capabilities = $6,
+               description = $7,
+               discoverable = $8,
+               status = $9
+           WHERE id = $1`,
+          [
+            tutorOppId,
+            matchedSubject?.id ?? null,
+            matchedSubject?.name ?? primarySubject,
+            matchedSubject?.code ?? null,
+            payload.expertise ?? [],
+            payload.subjects,
+            payload.hourlyNote?.trim() ?? '',
+            isAvailable,
+            oppStatus,
+          ]
+        );
+      } else if (isAvailable) {
+        await client.query(
+          `INSERT INTO learning_opportunities (
+             id, student_id, opportunity_type,
+             subject_id, subject_name, subject_code, selected_topics,
+             learning_goal, current_knowledge_level, expertise_level,
+             teaching_capabilities, preferred_learning_methods, languages,
+             learning_format, mandatory_format, availability_slots,
+             session_duration_minutes, description, discoverable, status
+           )
+           VALUES (
+             $1, $2, 'AVAILABLE_TO_TEACH',
+             $3, $4, $5, $6,
+             'Conceptual understanding', 'Advanced', 'Advanced',
+             $7, ARRAY[]::TEXT[], ARRAY['English']::TEXT[],
+             'Online', FALSE, '[]'::JSONB,
+             60, $8, TRUE, 'ACTIVE'
+           )`,
+          [
+            tutorOppId,
+            actor.id,
+            matchedSubject?.id ?? null,
+            matchedSubject?.name ?? primarySubject,
+            matchedSubject?.code ?? null,
+            payload.expertise ?? [],
+            payload.subjects,
+            payload.hourlyNote?.trim() ?? '',
+          ]
+        );
+      }
+    } else if (existingTutorOpp.rows[0] && !isAvailable) {
+      await client.query(
+        `UPDATE learning_opportunities SET status = 'PAUSED' WHERE id = $1`,
+        [tutorOppId]
+      );
+    }
+
     return mapTutorRow({
       ...res.rows[0],
       student_name: actor.name,
@@ -563,7 +643,9 @@ export async function getMatchingRecommendations(
            shared_subjects, matching_availability, match_reason, status
          )
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'SUGGESTED')
-         ON CONFLICT (student_id, matched_student_id) WHERE learning_request_id IS NULL DO UPDATE
+         ON CONFLICT (student_id, matched_student_id)
+         WHERE learning_request_id IS NULL AND opportunity_id IS NULL
+         DO UPDATE
            SET compatibility_score = EXCLUDED.compatibility_score,
                subject_overlap_score = EXCLUDED.subject_overlap_score,
                availability_overlap_score = EXCLUDED.availability_overlap_score,
@@ -611,6 +693,7 @@ export async function getMatchingRecommendations(
      JOIN users u ON u.id = mr.matched_student_id
      WHERE mr.student_id = $1
        AND mr.learning_request_id IS NULL
+       AND mr.opportunity_id IS NULL
        AND u.status = 'ACTIVE'
        AND mr.status <> 'DISMISSED'
      ORDER BY mr.compatibility_score DESC, mr.created_at DESC`,
@@ -651,7 +734,7 @@ export async function respondToMatch(
     }>(
       `UPDATE matching_results
        SET status = $1
-       WHERE id = $2 AND student_id = $3 AND learning_request_id IS NULL
+       WHERE id = $2 AND student_id = $3 AND learning_request_id IS NULL AND opportunity_id IS NULL
        RETURNING id, student_id, matched_student_id`,
       [nextStatus, matchId, actor.id]
     );

@@ -846,6 +846,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       setJoinedGroupIds(Array.from(joinedIds));
       setTutors(tutorData.tutors);
+      const myTutor = tutorData.tutors.find((t) => t.studentId === user.id);
+      if (myTutor) {
+        user.tutorProfile = myTutor;
+        user.isTutor = myTutor.isAvailable;
+      }
       if (tutorData.requests) {
         setTutoringRequests(tutorData.requests);
       } else {
@@ -1097,8 +1102,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!cognitoAuth.getActiveAuthToken()) return;
     const portalHint = selectedPortal ?? readSelectedPortalFromStorage();
     const user = await apiClient.fetchMe(portalHint ?? undefined);
-    setCurrentUser(user);
     await hydrateAwsWorkspace(user);
+    setCurrentUser(user);
   }, [hydrateAwsWorkspace, isSandboxMode, selectedPortal]);
 
   // Auth Actions
@@ -1707,7 +1712,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       if (!isSandboxMode) {
         const updatedUser = await apiClient.updateMyProfile(sanitized);
-        setCurrentUser(updatedUser);
+        setCurrentUser((prev) => ({
+          ...updatedUser,
+          isTutor: updatedUser.tutorProfile ? updatedUser.isTutor : prev.isTutor,
+          tutorProfile: updatedUser.tutorProfile ?? prev.tutorProfile,
+        }));
         addToast('Profile preferences saved.', 'success');
         return updatedUser;
       }
@@ -4206,16 +4215,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const updateMyTutorProfile = useCallback(
     async (updates: Partial<TutorProfile>): Promise<void> => {
       if (!isSandboxMode) {
-        const updatedProfile = await apiClient.upsertTutorProfile(updates);
+        const existing = currentUserRef.current.tutorProfile;
+        const fallbackSubjects =
+          existing?.subjects && existing.subjects.length > 0
+            ? existing.subjects
+            : currentUserRef.current.subjects ?? [];
+        const payload: Partial<TutorProfile> = {
+          subjects:
+            updates.subjects !== undefined ? updates.subjects : fallbackSubjects,
+          expertise:
+            updates.expertise !== undefined
+              ? updates.expertise
+              : existing?.expertise ?? [],
+          availability:
+            updates.availability !== undefined
+              ? updates.availability
+              : existing?.availability ??
+                currentUserRef.current.availabilitySlots ??
+                [],
+          hourlyNote:
+            updates.hourlyNote !== undefined
+              ? updates.hourlyNote
+              : existing?.hourlyNote ?? '',
+          isAvailable:
+            updates.isAvailable !== undefined
+              ? updates.isAvailable
+              : existing?.isAvailable ?? true,
+        };
+
+        const updatedProfile = await apiClient.upsertTutorProfile(payload);
         setTutors((list) => {
-          const exists = list.some((t) => t.id === updatedProfile.id);
+          const exists = list.some(
+            (t) =>
+              t.id === updatedProfile.id ||
+              t.studentId === updatedProfile.studentId
+          );
           if (exists) {
             return list.map((t) =>
-              t.id === updatedProfile.id ? updatedProfile : t
+              t.id === updatedProfile.id ||
+              t.studentId === updatedProfile.studentId
+                ? updatedProfile
+                : t
             );
           }
           return [updatedProfile, ...list];
         });
+        setStudents((list) =>
+          list.map((s) =>
+            s.id === updatedProfile.studentId
+              ? {
+                  ...s,
+                  isTutor: updatedProfile.isAvailable,
+                  tutorProfile: updatedProfile,
+                }
+              : s
+          )
+        );
         setCurrentUser((prev) => ({
           ...prev,
           isTutor: updatedProfile.isAvailable,

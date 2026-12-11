@@ -53,6 +53,7 @@ export const teachTopicEntrySchema = z.object({
   subjectId: z.string().trim().min(1).max(120).optional(),
   subjectCode: z.string().trim().min(1).max(40).optional(),
   subjectName: z.string().trim().min(1, 'subjectName is required.').max(150),
+  topicIds: z.array(z.string().trim().min(1).max(150)).max(30).optional().default([]),
   topics: z.array(z.string().trim().min(1).max(120)).max(30).optional().default([]),
   relatedTopics: z
     .array(z.string().trim().min(1).max(120))
@@ -63,16 +64,31 @@ export const teachTopicEntrySchema = z.object({
   goals: z.array(z.string().trim().min(1).max(80)).max(15).optional().default([]),
 });
 
+export const structuredLearnTopicSchema = z.object({
+  subjectId: z.string().trim().min(1).max(120).optional(),
+  subjectCode: z.string().trim().min(1).max(40).optional(),
+  subjectName: z.string().trim().min(1, 'subjectName is required.').max(150),
+  topicIds: z.array(z.string().trim().min(1).max(150)).max(30).optional().default([]),
+  topics: z.array(z.string().trim().min(1).max(120)).max(30).optional().default([]),
+  maxTeachLevel: knowledgeLevelSchema.optional(),
+  goals: z.array(z.string().trim().min(1).max(80)).max(15).optional().default([]),
+});
+
 export const upsertPeerProfileSchema = z.object({
   discoverable: z.boolean().optional().default(true),
   isAvailable: z.boolean().optional().default(true),
   learningIntro: z.string().trim().max(1000).optional().default(''),
+  hourlyNote: z.string().trim().max(500).optional(),
   teachTopics: z.array(teachTopicEntrySchema).max(30).optional().default([]),
   learnTopics: z
     .array(z.string().trim().min(1).max(120))
     .max(50)
     .optional()
     .default([]),
+  learnTopicsStructured: z
+    .array(structuredLearnTopicSchema)
+    .max(30)
+    .optional(),
   subjects: z.array(z.string().trim().min(1).max(150)).max(30).optional(),
   currentKnowledgeLevel: knowledgeLevelSchema.optional().default('Intermediate'),
   preferredLearningMethods: z
@@ -95,6 +111,13 @@ export const upsertPeerProfileSchema = z.object({
     .max(50)
     .optional()
     .default([]),
+  maxActiveCollaborations: z.coerce
+    .number()
+    .int('maxActiveCollaborations must be an integer.')
+    .min(1, 'maxActiveCollaborations must be at least 1.')
+    .max(50, 'maxActiveCollaborations must not exceed 50.')
+    .nullable()
+    .optional(),
 });
 
 export const createBlockSchema = z
@@ -121,6 +144,7 @@ export const createPeerRequestSchema = z
     subjectId: z.string().trim().min(1).max(120).optional().nullable(),
     subjectName: z.string().trim().max(150).optional().default(''),
     subjectCode: z.string().trim().max(40).optional().nullable(),
+    topicIds: z.array(z.string().trim().min(1).max(150)).max(30).optional().default([]),
     selectedTopics: z
       .array(z.string().trim().min(1).max(120))
       .max(30)
@@ -156,6 +180,14 @@ export const createPeerRequestSchema = z
       .max(50)
       .optional(),
     description: z.string().trim().max(1000).optional().default(''),
+    confirmed: z.boolean().optional(),
+    maxCollaborations: z.coerce
+      .number()
+      .int('maxCollaborations must be an integer.')
+      .min(1)
+      .max(50)
+      .nullable()
+      .optional(),
   })
   .refine((data) => Boolean(data.subjectId?.trim() || data.subjectName.trim()), {
     message: 'Either subjectId or subjectName is required.',
@@ -174,15 +206,22 @@ export const studentIdParamSchema = z.object({
   studentId: z.string().trim().min(1, 'studentId is required.'),
 });
 
-export const createPeerMatchSchema = z.object({
-  learningRequestId: z
-    .string()
-    .trim()
-    .min(1, 'learningRequestId is required.')
-    .max(120),
-  candidateId: z.string().trim().min(1, 'candidateId is required.').max(120),
-  note: z.string().trim().max(1000).optional().default(''),
-});
+export const createPeerMatchSchema = z
+  .object({
+    learningRequestId: z.string().trim().min(1).max(120).optional(),
+    opportunityId: z.string().trim().min(1).max(120).optional(),
+    targetOpportunityId: z.string().trim().min(1).max(120).optional(),
+    candidateId: z.string().trim().min(1, 'candidateId is required.').max(120),
+    note: z.string().trim().max(1000).optional().default(''),
+  })
+  .refine(
+    (data) =>
+      Boolean(data.learningRequestId?.trim() || data.opportunityId?.trim()),
+    {
+      message: 'Either learningRequestId or opportunityId is required.',
+      path: ['opportunityId'],
+    }
+  );
 
 export const matchIdParamSchema = z.object({
   id: z.string().trim().min(1, 'Match id is required.'),

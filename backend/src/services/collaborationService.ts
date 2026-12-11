@@ -74,7 +74,10 @@ export interface CollaborationFeedbackDto {
 export interface PeerCollaborationDto {
   id: string;
   matchRequestId: string;
-  learningRequestId: string;
+  learningRequestId: string | null;
+  opportunityId?: string | null;
+  targetOpportunityId?: string | null;
+  collaborationMode?: 'DIRECT' | 'RECIPROCAL';
   requesterId: string;
   candidateId: string;
   subjectId: string | null;
@@ -95,7 +98,10 @@ export interface PeerCollaborationDto {
 interface RawCollaborationRow {
   id: string;
   match_request_id: string;
-  learning_request_id: string;
+  learning_request_id: string | null;
+  opportunity_id?: string | null;
+  target_opportunity_id?: string | null;
+  collaboration_mode?: 'DIRECT' | 'RECIPROCAL';
   requester_id: string;
   candidate_id: string;
   subject_id: string | null;
@@ -354,7 +360,12 @@ function mapCollaborationRow(
   return {
     id: row.id,
     matchRequestId: row.match_request_id,
-    learningRequestId: row.learning_request_id,
+    learningRequestId: row.learning_request_id ?? null,
+    ...(row.opportunity_id !== undefined ? { opportunityId: row.opportunity_id } : {}),
+    ...(row.target_opportunity_id !== undefined
+      ? { targetOpportunityId: row.target_opportunity_id }
+      : {}),
+    ...(row.collaboration_mode ? { collaborationMode: row.collaboration_mode } : {}),
     requesterId: row.requester_id,
     candidateId: row.candidate_id,
     subjectId: row.subject_id ?? null,

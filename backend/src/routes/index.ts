@@ -7,6 +7,7 @@ import authRouter from './auth';
 import dashboardRouter from './dashboard';
 import filesRouter from './files';
 import groupsRouter from './groups';
+import learningOpportunitiesRouter from './learningOpportunities';
 import notesPoolRouter from './notesPool';
 import notificationsRouter from './notifications';
 import peerRouter from './peer';
@@ -36,6 +37,7 @@ router.use('/notes-pool', notesPoolRouter);
 router.use('/notifications', notificationsRouter);
 router.use('/dashboard', dashboardRouter);
 router.use('/peer', peerRouter);
+router.use('/learning-opportunities', learningOpportunitiesRouter);
 router.use('/', peerLearningRouter);
 
 export default router;

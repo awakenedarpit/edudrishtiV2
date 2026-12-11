@@ -178,9 +178,32 @@ export async function getRecommendations(
     );
     sendSuccess(res, {
       request: result.request,
+      requestId: result.requestId,
+      opportunityId: result.opportunityId,
+      directRecommendations: result.directRecommendations,
+      reciprocalRecommendations: result.reciprocalRecommendations,
       recommendations: result.recommendations,
       count: result.recommendations.length,
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getTeachingOpportunities(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.auth) {
+      sendError(res, 401, 'UNAUTHORIZED', 'Authentication is required.');
+      return;
+    }
+    const feed = await peerConnectService.listTeachingOpportunitiesFeed(
+      req.auth.user
+    );
+    sendSuccess(res, feed);
   } catch (err) {
     next(err);
   }

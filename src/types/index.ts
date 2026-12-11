@@ -927,10 +927,134 @@ export interface TeachTopicEntry {
   subjectId?: string;
   subjectCode?: string;
   subjectName: string;
+  topicIds?: string[];
   topics: string[];
   relatedTopics?: string[];
   maxTeachLevel?: KnowledgeLevel;
   goals?: string[];
+}
+
+export type OpportunityType =
+  | 'LOOKING_TO_LEARN'
+  | 'AVAILABLE_TO_TEACH'
+  | 'MUTUAL_LEARNING';
+
+export type OpportunityStatus =
+  | 'DRAFT'
+  | 'ACTIVE'
+  | 'PAUSED'
+  | 'FULFILLED'
+  | 'EXPIRED'
+  | 'CANCELLED';
+
+export type RecommendationType = 'DIRECT' | 'RECIPROCAL';
+
+export interface SubjectTopicItem {
+  id: string;
+  subjectId: string;
+  slug: string;
+  name: string;
+  clusterKey?: string;
+  aliases: string[];
+}
+
+export interface StructuredLearnTopic {
+  subjectId?: string;
+  subjectCode?: string;
+  subjectName: string;
+  topicIds?: string[];
+  topics: string[];
+}
+
+export interface LearningOpportunity {
+  id: string;
+  studentId: string;
+  studentDisplayName?: string;
+  branch?: string;
+  semester?: number;
+  opportunityType: OpportunityType;
+  subjectId?: string | null;
+  subjectName: string;
+  subjectCode?: string | null;
+  topicIds: string[];
+  selectedTopics: string[];
+  reverseSubjectId?: string | null;
+  reverseSubjectName?: string | null;
+  reverseSubjectCode?: string | null;
+  reverseTopicIds: string[];
+  reverseTopics: string[];
+  learningGoal: LearningGoal | string;
+  currentKnowledgeLevel: KnowledgeLevel;
+  expertiseLevel?: KnowledgeLevel | null;
+  teachingCapabilities: string[];
+  preferredLearningMethods: string[];
+  languages: string[];
+  learningFormat: PeerLearningFormat | string;
+  mandatoryFormat: boolean;
+  availabilitySlots: PeerAvailabilitySlot[];
+  sessionDurationMinutes: number;
+  description: string;
+  discoverable: boolean;
+  maxCollaborations?: number | null;
+  activeCollaborationsCount: number;
+  status: OpportunityStatus;
+  expiresAt?: string | null;
+  legacyLearningRequestId?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CreateLearningOpportunityPayload {
+  opportunityType: OpportunityType;
+  subjectId?: string | null;
+  subjectName: string;
+  subjectCode?: string | null;
+  topicIds?: string[];
+  selectedTopics?: string[];
+  reverseSubjectId?: string | null;
+  reverseSubjectName?: string | null;
+  reverseSubjectCode?: string | null;
+  reverseTopicIds?: string[];
+  reverseTopics?: string[];
+  learningGoal?: LearningGoal | string;
+  currentKnowledgeLevel?: KnowledgeLevel;
+  expertiseLevel?: KnowledgeLevel | null;
+  teachingCapabilities?: string[];
+  preferredLearningMethods?: string[];
+  languages?: string[];
+  learningFormat?: PeerLearningFormat | string;
+  mandatoryFormat?: boolean;
+  availabilitySlots?: PeerAvailabilitySlot[];
+  sessionDurationMinutes?: number;
+  description?: string;
+  discoverable?: boolean;
+  maxCollaborations?: number | null;
+  status?: OpportunityStatus;
+  expiresAt?: string | null;
+  confirmed?: boolean;
+}
+
+export type UpdateLearningOpportunityPayload = Partial<CreateLearningOpportunityPayload>;
+
+export interface ListLearningOpportunitiesQuery {
+  type?: OpportunityType;
+  status?: OpportunityStatus;
+  mine?: boolean;
+  subjectId?: string;
+  topic?: string;
+  search?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface PaginatedOpportunitiesResponse {
+  items: LearningOpportunity[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
 }
 
 export interface PeerConnectProfile {
@@ -944,6 +1068,7 @@ export interface PeerConnectProfile {
   learningIntro: string;
   teachTopics: TeachTopicEntry[];
   learnTopics: string[];
+  learnTopicsStructured?: StructuredLearnTopic[];
   subjects?: string[];
   skills?: string[];
   currentKnowledgeLevel: KnowledgeLevel;
@@ -951,6 +1076,9 @@ export interface PeerConnectProfile {
   languages: string[];
   preferredFormats: string[];
   availabilitySlots: PeerAvailabilitySlot[];
+  maxActiveCollaborations?: number | null;
+  activeCollaborationsCount?: number;
+  hourlyNote?: string;
   reliabilityScore?: number | null;
   completedCollaborations?: number;
   blockedUserIds?: string[];
@@ -962,20 +1090,26 @@ export interface UpsertPeerProfilePayload {
   learningIntro: string;
   teachTopics: TeachTopicEntry[];
   learnTopics: string[];
+  learnTopicsStructured?: StructuredLearnTopic[];
   currentKnowledgeLevel: KnowledgeLevel;
   preferredLearningMethods: string[];
   languages: string[];
   preferredFormats: string[];
   availabilitySlots: PeerAvailabilitySlot[];
   isAvailable?: boolean;
+  maxActiveCollaborations?: number | null;
+  activeCollaborationsCount?: number;
+  hourlyNote?: string;
 }
 
 export interface PeerLearningRequest {
   id: string;
   requesterId: string;
+  opportunityId?: string;
   subjectId?: string | null;
   subjectName: string;
   subjectCode?: string | null;
+  topicIds?: string[];
   selectedTopics: string[];
   learningGoal: LearningGoal | string;
   knowledgeLevel: KnowledgeLevel;
@@ -995,6 +1129,7 @@ export interface CreatePeerRequestPayload {
   subjectId?: string;
   subjectName: string;
   subjectCode?: string;
+  topicIds?: string[];
   selectedTopics: string[];
   learningGoal: LearningGoal | string;
   knowledgeLevel: KnowledgeLevel;
@@ -1005,6 +1140,7 @@ export interface CreatePeerRequestPayload {
   sessionDurationMinutes: number;
   availabilityPreferences?: PeerAvailabilitySlot[];
   description?: string;
+  confirmed?: boolean;
 }
 
 export interface PeerCriterionScores {
@@ -1035,6 +1171,57 @@ export interface PeerRecommendationItem {
   algorithmVersion?: string;
   existingMatchStatus?: PeerMatchStatus | null;
   existingMatchId?: string | null;
+  targetOpportunityId?: string;
+  recommendationType?: RecommendationType;
+  forwardScore?: number;
+  reverseScore?: number;
+  reciprocalSummary?: {
+    theyTeachYou: string[];
+    youTeachThem: string[];
+  };
+  candidateCanTeach?: string[];
+  candidateWantsToLearn?: string[];
+}
+
+export interface RecommendationBundle {
+  opportunityId?: string;
+  requestId?: string;
+  directRecommendations: PeerRecommendationItem[];
+  reciprocalRecommendations: PeerRecommendationItem[];
+  recommendations: PeerRecommendationItem[];
+}
+
+export interface InterestedStudentItem {
+  id: string;
+  studentId: string;
+  displayName: string;
+  branch?: string;
+  semester?: number;
+  opportunityId?: string;
+  targetOpportunityId?: string;
+  opportunityType?: OpportunityType;
+  subjectId?: string | null;
+  subjectName?: string;
+  subjectCode?: string | null;
+  selectedTopics: string[];
+  topicIds: string[];
+  learningGoal?: string;
+  learningFormat?: string;
+  score?: number;
+  band?: PeerCompatibilityBand;
+  reasons?: string[];
+  matchedTopics?: string[];
+  matchId?: string;
+  matchStatus?: PeerMatchStatus | null;
+  note?: string;
+  source?: string;
+  createdAt?: string;
+}
+
+export interface TeachingOpportunityFeed {
+  opportunities: LearningOpportunity[];
+  myOpportunities: LearningOpportunity[];
+  interestedStudents: InterestedStudentItem[];
 }
 
 export interface PublicPeerProfile {
@@ -1061,7 +1248,9 @@ export interface PeerMatchRequest {
   id: string;
   requesterId: string;
   candidateId: string;
-  learningRequestId: string;
+  learningRequestId?: string;
+  opportunityId?: string;
+  targetOpportunityId?: string;
   direction?: 'incoming' | 'outgoing';
   peerId?: string;
   peerDisplayName: string;
@@ -1087,7 +1276,9 @@ export interface PeerMatchRequest {
 
 export interface CreatePeerMatchPayload {
   candidateId: string;
-  learningRequestId: string;
+  learningRequestId?: string;
+  opportunityId?: string;
+  targetOpportunityId?: string;
   note?: string;
 }
 
@@ -1108,6 +1299,9 @@ export interface PeerCollaboration {
   id: string;
   matchId: string;
   learningRequestId?: string;
+  opportunityId?: string;
+  targetOpportunityId?: string;
+  collaborationMode?: RecommendationType;
   requesterId: string;
   candidateId: string;
   peerId?: string;

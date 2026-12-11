@@ -3,10 +3,9 @@ import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { query, withTransaction } from '../db/pool';
 import type { AuthenticatedUser } from '../middleware/auth';
 import {
-  ALGORITHM_VERSION,
   checkCandidateEligibility,
-  rankPeerCandidates,
   scoreCandidateMatch,
+  scoreReciprocalMatch,
   type AvailabilitySlotInput,
   type CandidateEligibilityProfile,
   type CompatibilityBand,
@@ -14,6 +13,7 @@ import {
   type KnowledgeLevel,
   type MatchRecommendationOutput,
   type MatchingRequestInput,
+  type OpportunityType,
   type TeachTopicEntry,
 } from './matchingEngine';
 import {
@@ -22,8 +22,24 @@ import {
   ForbiddenError,
   isPgError,
   NotFoundError,
+  ValidationError,
 } from '../utils/errors';
 import { createNotification, toIsoString } from './common';
+import {
+  cancelOrExpirePendingMatchesForOpportunity,
+  computeAndPersistOpportunityRecommendations,
+  expireStaleOpportunities,
+  getActiveCollaborationCountsByUser,
+  getBidirectionalBlockedIds,
+  listLearningOpportunities,
+  loadSingleCandidateBaseProfile,
+  mapOpportunityRowForViewer,
+  opportunityRowToCandidateOpp,
+  parseTeachTopics as parseUnifiedTeachTopics,
+  type LearningOpportunityDto,
+  type RawOpportunityRow,
+  type UnifiedRecommendationCard,
+} from './learningOpportunitiesService';
 
 export type PeerLearningRequestStatus = 'OPEN' | 'MATCHED' | 'CLOSED' | 'CANCELLED';
 export type PeerMatchStatus = 'Pending' | 'Accepted' | 'Declined' | 'Cancelled' | 'Expired';
@@ -43,8 +59,10 @@ export interface PeerConnectProfileDto {
   discoverable: boolean;
   isAvailable: boolean;
   learningIntro: string;
+  hourlyNote: string;
   teachTopics: TeachTopicEntry[];
   learnTopics: string[];
+  learnTopicsStructured: TeachTopicEntry[];
   subjects: string[];
   skills: string[];
   currentKnowledgeLevel: KnowledgeLevel;
@@ -52,6 +70,8 @@ export interface PeerConnectProfileDto {
   languages: string[];
   preferredFormats: string[];
   availabilitySlots: PeerAvailabilitySlotDto[];
+  maxActiveCollaborations: number | null;
+  activeCollaborationsCount: number;
   blockedUserIds: string[];
   reliabilityScore: number | null;
   completedCollaborations: number;
@@ -81,6 +101,7 @@ export interface PublicPeerProfileDto {
 export interface PeerLearningRequestDto {
   id: string;
   requesterId: string;
+  opportunityId?: string;
   subjectId: string | null;
   subjectName: string;
   subjectCode: string | null;
@@ -99,32 +120,15 @@ export interface PeerLearningRequestDto {
   updatedAt: string;
 }
 
-export interface SanitizedRecommendationCard {
-  candidateId: string;
-  displayName: string;
-  branch?: string;
-  semester?: number;
-  relevantTopics: string[];
-  score: number;
-  band: CompatibilityBand;
-  criterionScores: CriterionBreakdown;
-  reasons: string[];
-  limitations: string[];
-  overlappingMinutes: number;
-  overlapSummary: string;
-  matchedTopics: string[];
-  relatedTopicsMatched: string[];
-  algorithmVersion: string;
-  calculatedAt: string;
-  existingMatchStatus: PeerMatchStatus | null;
-  existingMatchId: string | null;
-}
+export type SanitizedRecommendationCard = UnifiedRecommendationCard;
 
 export interface PeerMatchRequestDto {
   id: string;
   requesterId: string;
   candidateId: string;
-  learningRequestId: string;
+  learningRequestId: string | null;
+  opportunityId?: string | null;
+  targetOpportunityId?: string | null;
   direction?: 'incoming' | 'outgoing';
   peerId?: string;
   peerDisplayName: string;
@@ -163,12 +167,15 @@ interface RawProfileRow {
   discoverable: boolean;
   is_available: boolean;
   learning_intro: string | null;
+  hourly_note: string | null;
   teach_topics: unknown;
   learn_topics: string[] | null;
+  learn_topics_structured: unknown;
   current_knowledge_level: KnowledgeLevel | null;
   preferred_learning_methods: string[] | null;
   languages: string[] | null;
   preferred_formats: string[] | null;
+  max_active_collaborations: number | null;
   reliability_score: string | number | null;
   completed_collaborations: number | null;
   updated_at: Date | string;
@@ -209,7 +216,9 @@ interface RawMatchRequestRow {
   id: string;
   requester_id: string;
   candidate_id: string;
-  learning_request_id: string;
+  learning_request_id: string | null;
+  opportunity_id: string | null;
+  target_opportunity_id: string | null;
   compatibility_score: number;
   compatibility_band: CompatibilityBand;
   criterion_scores: unknown;
@@ -409,7 +418,9 @@ function mapMatchRequestRow(
     id: row.id,
     requesterId: row.requester_id,
     candidateId: row.candidate_id,
-    learningRequestId: row.learning_request_id,
+    learningRequestId: row.learning_request_id ?? null,
+    opportunityId: row.opportunity_id ?? null,
+    targetOpportunityId: row.target_opportunity_id ?? null,
     direction: isOutgoing ? 'outgoing' : 'incoming',
     peerId,
     peerDisplayName,
@@ -433,55 +444,6 @@ function mapMatchRequestRow(
   };
 }
 
-function buildCandidateProfileFromRow(
-  row: RawCandidateJoinRow,
-  slots: AvailabilitySlotInput[],
-  hasConflictingActiveMatch: boolean
-): CandidateEligibilityProfile {
-  const hasProfile = Boolean(row.profile_id);
-  const teachTopics = parseTeachTopics(row.teach_topics);
-  const subjects = hasProfile
-    ? row.profile_subjects ?? []
-    : row.user_subjects ?? [];
-  const preferredLearningMethods = hasProfile
-    ? row.preferred_learning_methods ?? []
-    : row.user_study_preferences ?? [];
-  const languages = hasProfile ? row.languages ?? [] : [];
-  const preferredFormats = hasProfile
-    ? row.preferred_formats ?? []
-    : row.user_study_mode
-      ? [row.user_study_mode]
-      : [];
-
-  return {
-    userId: row.user_id,
-    displayName: row.name,
-    memberId: row.member_id,
-    branch: row.branch,
-    semester: row.semester,
-    role: row.role,
-    status: row.status,
-    discoverable: hasProfile
-      ? Boolean(row.discoverable) && Boolean(row.is_available)
-      : true,
-    learningIntro: hasProfile ? row.learning_intro ?? '' : row.bio ?? '',
-    teachTopics,
-    subjects,
-    skills: row.user_skills ?? [],
-    currentKnowledgeLevel: row.current_knowledge_level ?? 'Intermediate',
-    preferredLearningMethods,
-    languages,
-    preferredFormats,
-    reliabilityScore:
-      row.reliability_score !== null && row.reliability_score !== undefined
-        ? Number(row.reliability_score)
-        : null,
-    completedCollaborations: Number(row.completed_collaborations ?? 0),
-    availabilitySlots: slots,
-    hasConflictingActiveMatch,
-  };
-}
-
 async function getUserAvailabilitySlots(
   userId: string,
   client?: PoolClient
@@ -497,333 +459,15 @@ async function getUserAvailabilitySlots(
   return res.rows.map(mapSlotRow);
 }
 
-async function getBidirectionalBlockedIds(
-  userId: string,
-  client?: PoolClient
-): Promise<Set<string>> {
-  const res = await dbQuery<{ other_id: string }>(
-    `SELECT CASE WHEN blocker_id = $1 THEN blocked_id ELSE blocker_id END AS other_id
-     FROM peer_blocks
-     WHERE blocker_id = $1 OR blocked_id = $1`,
-    [userId],
-    client
-  );
-  return new Set(res.rows.map((r) => r.other_id));
-}
-
-async function buildMatchingRequestInput(
-  row: RawLearningRequestRow,
-  client?: PoolClient
-): Promise<MatchingRequestInput> {
-  const explicitSlots = parseAvailabilityJson(row.availability_preferences);
-  const requesterAvailability =
-    explicitSlots.length > 0
-      ? explicitSlots
-      : await getUserAvailabilitySlots(row.requester_id, client);
-
-  return {
-    id: row.id,
-    requesterId: row.requester_id,
-    subjectId: row.subject_id,
-    subjectName: row.subject_name,
-    subjectCode: row.subject_code,
-    selectedTopics: row.selected_topics ?? [],
-    learningGoal: row.learning_goal,
-    knowledgeLevel: row.knowledge_level,
-    preferredMethods: row.preferred_methods ?? [],
-    preferredLanguage: row.preferred_language,
-    learningFormat: row.learning_format,
-    mandatoryFormat: Boolean(row.mandatory_format),
-    sessionDurationMinutes: Number(row.session_duration_minutes),
-    requesterAvailability,
-  };
-}
-
-async function loadCandidateProfileById(
-  candidateId: string,
-  learningRequestId: string,
-  client?: PoolClient
-): Promise<CandidateEligibilityProfile | null> {
-  const res = await dbQuery<RawCandidateJoinRow>(
-    `SELECT u.id AS user_id, u.name, u.avatar_initials, u.member_id, u.branch, u.semester,
-            u.role, u.status, u.bio, u.subjects AS user_subjects, u.skills AS user_skills,
-            u.study_preferences AS user_study_preferences, u.study_mode AS user_study_mode,
-            p.id AS profile_id, p.discoverable, p.is_available, p.learning_intro,
-            p.teach_topics, p.learn_topics, p.subjects AS profile_subjects,
-            p.current_knowledge_level, p.preferred_learning_methods, p.languages,
-            p.preferred_formats, p.reliability_score, p.completed_collaborations
-     FROM users u
-     LEFT JOIN peer_learning_profiles p ON p.user_id = u.id
-     WHERE u.id = $1
-     LIMIT 1`,
-    [candidateId],
-    client
-  );
-  const row = res.rows[0];
-  if (!row) return null;
-
-  const slots = await getUserAvailabilitySlots(candidateId, client);
-
-  const conflictRes = await dbQuery<{ id: string }>(
-    `SELECT id
-     FROM peer_match_requests
-     WHERE learning_request_id = $1
-       AND status = 'Accepted'
-     LIMIT 1`,
-    [learningRequestId],
-    client
-  );
-
-  return buildCandidateProfileFromRow(
-    row,
-    slots,
-    (conflictRes.rowCount ?? 0) > 0
-  );
-}
-
-async function loadAllStudentCandidateProfiles(
-  requesterId: string,
-  learningRequestId: string,
-  client?: PoolClient
-): Promise<CandidateEligibilityProfile[]> {
-  const res = await dbQuery<RawCandidateJoinRow>(
-    `SELECT u.id AS user_id, u.name, u.avatar_initials, u.member_id, u.branch, u.semester,
-            u.role, u.status, u.bio, u.subjects AS user_subjects, u.skills AS user_skills,
-            u.study_preferences AS user_study_preferences, u.study_mode AS user_study_mode,
-            p.id AS profile_id, p.discoverable, p.is_available, p.learning_intro,
-            p.teach_topics, p.learn_topics, p.subjects AS profile_subjects,
-            p.current_knowledge_level, p.preferred_learning_methods, p.languages,
-            p.preferred_formats, p.reliability_score, p.completed_collaborations
-     FROM users u
-     LEFT JOIN peer_learning_profiles p ON p.user_id = u.id
-     WHERE u.id <> $1`,
-    [requesterId],
-    client
-  );
-
-  if (res.rows.length === 0) return [];
-
-  const candidateIds = res.rows.map((r) => r.user_id);
-  const slotsRes = await dbQuery<RawSlotRow>(
-    `SELECT id, user_id, day_of_week, start_minute, end_minute, timezone, is_active
-     FROM peer_availability_slots
-     WHERE user_id = ANY($1::text[]) AND is_active = TRUE
-     ORDER BY day_of_week ASC, start_minute ASC`,
-    [candidateIds],
-    client
-  );
-
-  const slotsByUser = new Map<string, AvailabilitySlotInput[]>();
-  for (const s of slotsRes.rows) {
-    const list = slotsByUser.get(s.user_id) ?? [];
-    list.push({
-      dayOfWeek: Number(s.day_of_week),
-      startMinute: Number(s.start_minute),
-      endMinute: Number(s.end_minute),
-      timezone: s.timezone,
-    });
-    slotsByUser.set(s.user_id, list);
-  }
-
-  const conflictRes = await dbQuery<{ id: string }>(
-    `SELECT id
-     FROM peer_match_requests
-     WHERE learning_request_id = $1
-       AND status = 'Accepted'
-     LIMIT 1`,
-    [learningRequestId],
-    client
-  );
-  const hasAcceptedMatchForRequest = (conflictRes.rowCount ?? 0) > 0;
-
-  return res.rows.map((row) =>
-    buildCandidateProfileFromRow(
-      row,
-      slotsByUser.get(row.user_id) ?? [],
-      hasAcceptedMatchForRequest
-    )
-  );
-}
-
-function collectRelevantTopicsForCard(
-  request: MatchingRequestInput,
-  candidate: CandidateEligibilityProfile,
-  rec: MatchRecommendationOutput
-): string[] {
-  const reqSubLower = request.subjectName.trim().toLowerCase();
-  const reqCodeLower = request.subjectCode?.trim().toLowerCase() ?? '';
-  const matchingEntries = candidate.teachTopics.filter((entry) => {
-    if (request.subjectId && entry.subjectId === request.subjectId) return true;
-    if (
-      reqCodeLower &&
-      entry.subjectCode &&
-      entry.subjectCode.trim().toLowerCase() === reqCodeLower
-    ) {
-      return true;
-    }
-    return entry.subjectName.trim().toLowerCase() === reqSubLower;
-  });
-
-  const pool =
-    matchingEntries.length > 0
-      ? matchingEntries.flatMap((e) => e.topics)
-      : candidate.teachTopics.flatMap((e) => e.topics);
-
-  return uniqueTrimmed([...rec.matchedTopics, ...pool]).slice(0, 12);
-}
-
-async function persistMatchingSnapshotAndBuildCards(
-  requestRow: RawLearningRequestRow,
-  matchingInput: MatchingRequestInput,
-  client: PoolClient
-): Promise<SanitizedRecommendationCard[]> {
-  const candidates = await loadAllStudentCandidateProfiles(
-    requestRow.requester_id,
-    requestRow.id,
-    client
-  );
-  const blockedIds = await getBidirectionalBlockedIds(
-    requestRow.requester_id,
-    client
-  );
-  const existingMatchesRes = await client.query<{
-    id: string;
-    candidate_id: string;
-    status: PeerMatchStatus;
-  }>(
-    `SELECT id, candidate_id, status
-     FROM peer_match_requests
-     WHERE learning_request_id = $1
-     ORDER BY created_at DESC`,
-    [requestRow.id]
-  );
-
-  const { recommendations } = rankPeerCandidates(
-    matchingInput,
-    candidates,
-    blockedIds
-  );
-
-  const candidateMap = new Map(candidates.map((c) => [c.userId, c]));
-  const matchByCandidate = new Map<
-    string,
-    { id: string; status: PeerMatchStatus }
-  >();
-  for (const m of existingMatchesRes.rows) {
-    if (!matchByCandidate.has(m.candidate_id)) {
-      matchByCandidate.set(m.candidate_id, { id: m.id, status: m.status });
-    }
-  }
-
-  const matchedCandidateIds = recommendations.map((r) => r.candidateId);
-  if (matchedCandidateIds.length === 0) {
-    await client.query(
-      `DELETE FROM matching_results WHERE learning_request_id = $1`,
-      [requestRow.id]
-    );
-  } else {
-    await client.query(
-      `DELETE FROM matching_results
-       WHERE learning_request_id = $1
-         AND NOT (matched_student_id = ANY($2::text[]))`,
-      [requestRow.id, matchedCandidateIds]
-    );
-  }
-
-  const calculatedAt = new Date().toISOString();
-  const cards: SanitizedRecommendationCard[] = [];
-
-  for (const rec of recommendations) {
-    await client.query(
-      `INSERT INTO matching_results (
-         id, student_id, matched_student_id, learning_request_id,
-         compatibility_score, subject_overlap_score, availability_overlap_score,
-         shared_subjects, matching_availability, match_reason,
-         status, is_sample_data,
-         criterion_scores, explanation_reasons, limitation_notes,
-         compatibility_band, algorithm_version, calculated_at
-       )
-       VALUES (
-         $1, $2, $3, $4,
-         $5, $6, $7,
-         $8, $9, $10,
-         'SUGGESTED', FALSE,
-         $11::jsonb, $12, $13,
-         $14, $15, $16::timestamptz
-       )
-       ON CONFLICT (learning_request_id, matched_student_id)
-       WHERE learning_request_id IS NOT NULL
-       DO UPDATE SET
-         compatibility_score = EXCLUDED.compatibility_score,
-         subject_overlap_score = EXCLUDED.subject_overlap_score,
-         availability_overlap_score = EXCLUDED.availability_overlap_score,
-         shared_subjects = EXCLUDED.shared_subjects,
-         matching_availability = EXCLUDED.matching_availability,
-         match_reason = EXCLUDED.match_reason,
-         criterion_scores = EXCLUDED.criterion_scores,
-         explanation_reasons = EXCLUDED.explanation_reasons,
-         limitation_notes = EXCLUDED.limitation_notes,
-         compatibility_band = EXCLUDED.compatibility_band,
-         algorithm_version = EXCLUDED.algorithm_version,
-         calculated_at = EXCLUDED.calculated_at`,
-      [
-        `mr-${randomUUID()}`,
-        requestRow.requester_id,
-        rec.candidateId,
-        requestRow.id,
-        rec.score,
-        rec.criterionScores.subjectTopic ?? 0,
-        rec.criterionScores.availability ?? 0,
-        uniqueTrimmed([requestRow.subject_name, ...rec.matchedTopics]),
-        [rec.overlapSummary],
-        rec.reasons.join('; '),
-        JSON.stringify(rec.criterionScores),
-        rec.reasons,
-        rec.limitations,
-        rec.band,
-        rec.algorithmVersion || ALGORITHM_VERSION,
-        calculatedAt,
-      ]
-    );
-
-    const candidate = candidateMap.get(rec.candidateId);
-    const existingMatch = matchByCandidate.get(rec.candidateId);
-
-    cards.push({
-      candidateId: rec.candidateId,
-      displayName: rec.displayName,
-      ...(rec.branch ? { branch: rec.branch } : {}),
-      ...(rec.semester != null ? { semester: rec.semester } : {}),
-      relevantTopics: candidate
-        ? collectRelevantTopicsForCard(matchingInput, candidate, rec)
-        : rec.matchedTopics,
-      score: rec.score,
-      band: rec.band,
-      criterionScores: rec.criterionScores,
-      reasons: rec.reasons,
-      limitations: rec.limitations,
-      overlappingMinutes: rec.overlappingMinutes,
-      overlapSummary: rec.overlapSummary,
-      matchedTopics: rec.matchedTopics,
-      relatedTopicsMatched: rec.relatedTopicsMatched,
-      algorithmVersion: rec.algorithmVersion,
-      calculatedAt,
-      existingMatchStatus: existingMatch?.status ?? null,
-      existingMatchId: existingMatch?.id ?? null,
-    });
-  }
-
-  return cards;
-}
-
 export async function getMyPeerProfile(
   actor: AuthenticatedUser
 ): Promise<PeerConnectProfileDto> {
-  const [profileRes, slots, blocksRes] = await Promise.all([
+  const [profileRes, slots, blocksRes, activeCounts] = await Promise.all([
     query<RawProfileRow>(
       `SELECT id, user_id, subjects, discoverable, is_available, learning_intro,
-              teach_topics, learn_topics, current_knowledge_level,
-              preferred_learning_methods, languages, preferred_formats,
+              hourly_note, teach_topics, learn_topics, learn_topics_structured,
+              current_knowledge_level, preferred_learning_methods, languages,
+              preferred_formats, max_active_collaborations,
               reliability_score, completed_collaborations, updated_at
        FROM peer_learning_profiles
        WHERE user_id = $1
@@ -835,10 +479,12 @@ export async function getMyPeerProfile(
       `SELECT blocked_id FROM peer_blocks WHERE blocker_id = $1 ORDER BY created_at DESC`,
       [actor.id]
     ),
+    getActiveCollaborationCountsByUser([actor.id]),
   ]);
 
   const row = profileRes.rows[0];
   const blockedUserIds = blocksRes.rows.map((r) => r.blocked_id);
+  const activeCollaborationsCount = activeCounts.get(actor.id) ?? 0;
 
   if (!row) {
     return {
@@ -849,8 +495,10 @@ export async function getMyPeerProfile(
       discoverable: true,
       isAvailable: true,
       learningIntro: actor.bio ?? '',
+      hourlyNote: '',
       teachTopics: [],
       learnTopics: [],
+      learnTopicsStructured: [],
       subjects: actor.subjects ?? [],
       skills: actor.skills ?? [],
       currentKnowledgeLevel: 'Intermediate',
@@ -858,6 +506,8 @@ export async function getMyPeerProfile(
       languages: ['English'],
       preferredFormats: actor.studyMode ? [actor.studyMode] : ['Online'],
       availabilitySlots: slots,
+      maxActiveCollaborations: null,
+      activeCollaborationsCount,
       blockedUserIds,
       reliabilityScore: null,
       completedCollaborations: 0,
@@ -873,8 +523,10 @@ export async function getMyPeerProfile(
     discoverable: Boolean(row.discoverable),
     isAvailable: Boolean(row.is_available),
     learningIntro: row.learning_intro ?? '',
-    teachTopics: parseTeachTopics(row.teach_topics),
+    hourlyNote: row.hourly_note ?? '',
+    teachTopics: parseUnifiedTeachTopics(row.teach_topics),
     learnTopics: row.learn_topics ?? [],
+    learnTopicsStructured: parseUnifiedTeachTopics(row.learn_topics_structured),
     subjects: row.subjects ?? [],
     skills: actor.skills ?? [],
     currentKnowledgeLevel: row.current_knowledge_level ?? 'Intermediate',
@@ -882,6 +534,12 @@ export async function getMyPeerProfile(
     languages: row.languages ?? [],
     preferredFormats: row.preferred_formats ?? [],
     availabilitySlots: slots,
+    maxActiveCollaborations:
+      row.max_active_collaborations !== null &&
+      row.max_active_collaborations !== undefined
+        ? Number(row.max_active_collaborations)
+        : null,
+    activeCollaborationsCount,
     blockedUserIds,
     reliabilityScore:
       row.reliability_score !== null && row.reliability_score !== undefined
@@ -898,14 +556,17 @@ export async function upsertMyPeerProfile(
     discoverable: boolean;
     isAvailable: boolean;
     learningIntro: string;
+    hourlyNote?: string;
     teachTopics: TeachTopicEntry[];
     learnTopics: string[];
+    learnTopicsStructured?: TeachTopicEntry[];
     subjects?: string[];
     currentKnowledgeLevel: KnowledgeLevel;
     preferredLearningMethods: string[];
     languages: string[];
     preferredFormats: string[];
     availabilitySlots: AvailabilitySlotInput[];
+    maxActiveCollaborations?: number | null;
   }
 ): Promise<PeerConnectProfileDto> {
   return withTransaction(async (client) => {
@@ -914,32 +575,71 @@ export async function upsertMyPeerProfile(
         ? uniqueTrimmed(payload.subjects)
         : uniqueTrimmed(payload.teachTopics.map((t) => t.subjectName));
 
+    const existingProfileRes = await client.query<{
+      hourly_note: string | null;
+      learn_topics_structured: unknown;
+      max_active_collaborations: number | null;
+    }>(
+      `SELECT hourly_note, learn_topics_structured, max_active_collaborations
+       FROM peer_learning_profiles
+       WHERE user_id = $1
+       LIMIT 1`,
+      [actor.id]
+    );
+    const existingProfile = existingProfileRes.rows[0];
+
+    const resolvedHourlyNote =
+      payload.hourlyNote !== undefined
+        ? payload.hourlyNote.trim()
+        : existingProfile?.hourly_note ?? '';
+    const resolvedLearnStructured =
+      payload.learnTopicsStructured !== undefined
+        ? payload.learnTopicsStructured
+        : parseUnifiedTeachTopics(existingProfile?.learn_topics_structured);
+    const resolvedMaxActive =
+      payload.maxActiveCollaborations !== undefined
+        ? payload.maxActiveCollaborations
+        : existingProfile?.max_active_collaborations ?? null;
+
+    const mergedLearnTopics = uniqueTrimmed([
+      ...payload.learnTopics,
+      ...resolvedLearnStructured.flatMap((entry) =>
+        entry.topics.length > 0 ? entry.topics : [entry.subjectName]
+      ),
+    ]);
+
     const profileId = `peer-${randomUUID()}`;
     const upsertRes = await client.query<RawProfileRow>(
       `INSERT INTO peer_learning_profiles (
-         id, user_id, discoverable, is_available, learning_intro,
-         teach_topics, learn_topics, current_knowledge_level,
-         preferred_learning_methods, languages, preferred_formats, subjects
+         id, user_id, discoverable, is_available, learning_intro, hourly_note,
+         teach_topics, learn_topics, learn_topics_structured, current_knowledge_level,
+         preferred_learning_methods, languages, preferred_formats, subjects,
+         max_active_collaborations
        )
        VALUES (
-         $1, $2, $3, $4, $5,
-         $6::jsonb, $7, $8,
-         $9, $10, $11, $12
+         $1, $2, $3, $4, $5, $6,
+         $7::jsonb, $8, $9::jsonb, $10,
+         $11, $12, $13, $14,
+         $15
        )
        ON CONFLICT (user_id) DO UPDATE SET
          discoverable = EXCLUDED.discoverable,
          is_available = EXCLUDED.is_available,
          learning_intro = EXCLUDED.learning_intro,
+         hourly_note = EXCLUDED.hourly_note,
          teach_topics = EXCLUDED.teach_topics,
          learn_topics = EXCLUDED.learn_topics,
+         learn_topics_structured = EXCLUDED.learn_topics_structured,
          current_knowledge_level = EXCLUDED.current_knowledge_level,
          preferred_learning_methods = EXCLUDED.preferred_learning_methods,
          languages = EXCLUDED.languages,
          preferred_formats = EXCLUDED.preferred_formats,
-         subjects = EXCLUDED.subjects
+         subjects = EXCLUDED.subjects,
+         max_active_collaborations = EXCLUDED.max_active_collaborations
        RETURNING id, user_id, subjects, discoverable, is_available, learning_intro,
-                 teach_topics, learn_topics, current_knowledge_level,
-                 preferred_learning_methods, languages, preferred_formats,
+                 hourly_note, teach_topics, learn_topics, learn_topics_structured,
+                 current_knowledge_level, preferred_learning_methods, languages,
+                 preferred_formats, max_active_collaborations,
                  reliability_score, completed_collaborations, updated_at`,
       [
         profileId,
@@ -947,15 +647,23 @@ export async function upsertMyPeerProfile(
         payload.discoverable,
         payload.isAvailable,
         payload.learningIntro.trim(),
+        resolvedHourlyNote,
         JSON.stringify(payload.teachTopics),
-        uniqueTrimmed(payload.learnTopics),
+        mergedLearnTopics,
+        JSON.stringify(resolvedLearnStructured),
         payload.currentKnowledgeLevel,
         uniqueTrimmed(payload.preferredLearningMethods),
         uniqueTrimmed(payload.languages),
         uniqueTrimmed(payload.preferredFormats),
         derivedSubjects,
+        resolvedMaxActive,
       ]
     );
+
+    await client.query(`UPDATE users SET is_tutor = $1 WHERE id = $2`, [
+      payload.isAvailable,
+      actor.id,
+    ]);
 
     await client.query(`DELETE FROM peer_availability_slots WHERE user_id = $1`, [
       actor.id,
@@ -981,10 +689,13 @@ export async function upsertMyPeerProfile(
       insertedSlots.push(mapSlotRow(slotRes.rows[0]));
     }
 
-    const blocksRes = await client.query<{ blocked_id: string }>(
-      `SELECT blocked_id FROM peer_blocks WHERE blocker_id = $1 ORDER BY created_at DESC`,
-      [actor.id]
-    );
+    const [blocksRes, activeCounts] = await Promise.all([
+      client.query<{ blocked_id: string }>(
+        `SELECT blocked_id FROM peer_blocks WHERE blocker_id = $1 ORDER BY created_at DESC`,
+        [actor.id]
+      ),
+      getActiveCollaborationCountsByUser([actor.id], client),
+    ]);
 
     const row = upsertRes.rows[0];
     return {
@@ -996,8 +707,10 @@ export async function upsertMyPeerProfile(
       discoverable: Boolean(row.discoverable),
       isAvailable: Boolean(row.is_available),
       learningIntro: row.learning_intro ?? '',
-      teachTopics: parseTeachTopics(row.teach_topics),
+      hourlyNote: row.hourly_note ?? '',
+      teachTopics: parseUnifiedTeachTopics(row.teach_topics),
       learnTopics: row.learn_topics ?? [],
+      learnTopicsStructured: parseUnifiedTeachTopics(row.learn_topics_structured),
       subjects: row.subjects ?? [],
       skills: actor.skills ?? [],
       currentKnowledgeLevel: row.current_knowledge_level ?? 'Intermediate',
@@ -1005,6 +718,12 @@ export async function upsertMyPeerProfile(
       languages: row.languages ?? [],
       preferredFormats: row.preferred_formats ?? [],
       availabilitySlots: insertedSlots,
+      maxActiveCollaborations:
+        row.max_active_collaborations !== null &&
+        row.max_active_collaborations !== undefined
+          ? Number(row.max_active_collaborations)
+          : null,
+      activeCollaborationsCount: activeCounts.get(actor.id) ?? 0,
       blockedUserIds: blocksRes.rows.map((r) => r.blocked_id),
       reliabilityScore:
         row.reliability_score !== null && row.reliability_score !== undefined
@@ -1096,12 +815,80 @@ export async function unblockPeerUser(
   };
 }
 
+async function ensureOpportunityForLegacyRequest(
+  requestRow: RawLearningRequestRow,
+  client: PoolClient
+): Promise<RawOpportunityRow> {
+  const existingRes = await client.query<RawOpportunityRow>(
+    `SELECT lo.*, u.name AS student_name, u.branch AS student_branch, u.semester AS student_semester
+     FROM learning_opportunities lo
+     JOIN users u ON u.id = lo.student_id
+     WHERE lo.legacy_learning_request_id = $1
+     LIMIT 1`,
+    [requestRow.id]
+  );
+  if (existingRes.rows[0]) {
+    return existingRes.rows[0];
+  }
+
+  const oppStatus =
+    requestRow.status === 'OPEN'
+      ? 'ACTIVE'
+      : requestRow.status === 'MATCHED'
+        ? 'FULFILLED'
+        : 'CANCELLED';
+  const oppId = `opp-${requestRow.id}`;
+  const insertedRes = await client.query<RawOpportunityRow>(
+    `INSERT INTO learning_opportunities (
+       id, student_id, opportunity_type,
+       subject_id, subject_name, subject_code, selected_topics,
+       learning_goal, current_knowledge_level, preferred_learning_methods,
+       languages, learning_format, mandatory_format, availability_slots,
+       session_duration_minutes, description, discoverable, max_collaborations,
+       status, legacy_learning_request_id
+     )
+     VALUES (
+       $1, $2, 'LOOKING_TO_LEARN',
+       $3, $4, $5, $6,
+       $7, $8, $9,
+       $10, $11, $12, $13::jsonb,
+       $14, $15, TRUE, 1,
+       $16, $17
+     )
+     ON CONFLICT (legacy_learning_request_id) DO UPDATE
+       SET subject_name = EXCLUDED.subject_name
+     RETURNING *`,
+    [
+      oppId,
+      requestRow.requester_id,
+      requestRow.subject_id,
+      requestRow.subject_name,
+      requestRow.subject_code,
+      requestRow.selected_topics ?? [],
+      requestRow.learning_goal,
+      requestRow.knowledge_level,
+      requestRow.preferred_methods ?? [],
+      [requestRow.preferred_language || 'English'],
+      requestRow.learning_format || 'Online',
+      Boolean(requestRow.mandatory_format),
+      JSON.stringify(parseAvailabilityJson(requestRow.availability_preferences)),
+      requestRow.session_duration_minutes,
+      requestRow.description ?? '',
+      oppStatus,
+      requestRow.id,
+    ]
+  );
+
+  return insertedRes.rows[0];
+}
+
 export async function createPeerLearningRequest(
   actor: AuthenticatedUser,
   payload: {
     subjectId?: string | null;
     subjectName: string;
     subjectCode?: string | null;
+    topicIds?: string[];
     selectedTopics: string[];
     learningGoal: string;
     knowledgeLevel: KnowledgeLevel;
@@ -1112,12 +899,26 @@ export async function createPeerLearningRequest(
     sessionDurationMinutes: number;
     availabilityPreferences?: AvailabilitySlotInput[];
     description: string;
+    confirmed?: boolean;
+    maxCollaborations?: number | null;
   }
 ): Promise<{
   request: PeerLearningRequestDto;
+  opportunity: LearningOpportunityDto;
+  opportunityId: string;
+  directRecommendations: SanitizedRecommendationCard[];
+  reciprocalRecommendations: SanitizedRecommendationCard[];
   recommendations: SanitizedRecommendationCard[];
 }> {
+  if (payload.confirmed === false) {
+    throw new ValidationError(
+      'Explicit confirmation is required to publish a learning request.'
+    );
+  }
+
   return withTransaction(async (client) => {
+    await expireStaleOpportunities(client);
+
     let resolvedSubjectId: string | null = payload.subjectId?.trim() || null;
     let resolvedSubjectName = payload.subjectName.trim();
     let resolvedSubjectCode: string | null = payload.subjectCode?.trim() || null;
@@ -1142,6 +943,27 @@ export async function createPeerLearningRequest(
       throw new BadRequestError('Subject name is required.', 'VALIDATION_ERROR');
     }
 
+    const cleanTopicIds = uniqueTrimmed(payload.topicIds ?? []);
+    const resolvedTopicNames: string[] = [];
+    if (cleanTopicIds.length > 0) {
+      const topicRes = await client.query<{ id: string; name: string }>(
+        `SELECT id, name FROM subject_topics WHERE id = ANY($1::text[])`,
+        [cleanTopicIds]
+      );
+      const byId = new Map(topicRes.rows.map((r) => [r.id, r.name]));
+      for (const tid of cleanTopicIds) {
+        const name = byId.get(tid);
+        if (!name) {
+          throw new ValidationError(`Referenced topic '${tid}' does not exist.`);
+        }
+        resolvedTopicNames.push(name);
+      }
+    }
+    const finalTopics = uniqueTrimmed([
+      ...resolvedTopicNames,
+      ...payload.selectedTopics,
+    ]);
+
     const reqId = `plr-${randomUUID()}`;
     const insertRes = await client.query<RawLearningRequestRow>(
       `INSERT INTO peer_learning_requests (
@@ -1165,7 +987,7 @@ export async function createPeerLearningRequest(
         resolvedSubjectId,
         resolvedSubjectName,
         resolvedSubjectCode,
-        uniqueTrimmed(payload.selectedTopics),
+        finalTopics,
         payload.learningGoal.trim(),
         payload.knowledgeLevel,
         uniqueTrimmed(payload.preferredMethods),
@@ -1179,16 +1001,70 @@ export async function createPeerLearningRequest(
     );
 
     const requestRow = insertRes.rows[0];
-    const matchingInput = await buildMatchingRequestInput(requestRow, client);
-    const recommendations = await persistMatchingSnapshotAndBuildCards(
-      requestRow,
-      matchingInput,
+    const oppId = `opp-${randomUUID()}`;
+    const maxCollaborations =
+      payload.maxCollaborations !== undefined ? payload.maxCollaborations : 1;
+
+    const oppRes = await client.query<RawOpportunityRow>(
+      `INSERT INTO learning_opportunities (
+         id, student_id, opportunity_type,
+         subject_id, subject_name, subject_code, topic_ids, selected_topics,
+         learning_goal, current_knowledge_level, preferred_learning_methods,
+         languages, learning_format, mandatory_format, availability_slots,
+         session_duration_minutes, description, discoverable, max_collaborations,
+         status, legacy_learning_request_id
+       )
+       VALUES (
+         $1, $2, 'LOOKING_TO_LEARN',
+         $3, $4, $5, $6, $7,
+         $8, $9, $10,
+         $11, $12, $13, $14::jsonb,
+         $15, $16, TRUE, $17,
+         'ACTIVE', $18
+       )
+       RETURNING *`,
+      [
+        oppId,
+        actor.id,
+        resolvedSubjectId,
+        resolvedSubjectName,
+        resolvedSubjectCode,
+        cleanTopicIds,
+        finalTopics,
+        payload.learningGoal.trim(),
+        payload.knowledgeLevel,
+        uniqueTrimmed(payload.preferredMethods),
+        [payload.preferredLanguage.trim() || 'English'],
+        payload.learningFormat.trim(),
+        payload.mandatoryFormat,
+        JSON.stringify(payload.availabilityPreferences ?? []),
+        payload.sessionDurationMinutes,
+        payload.description.trim(),
+        maxCollaborations,
+        reqId,
+      ]
+    );
+
+    const oppRow = oppRes.rows[0];
+    oppRow.student_name = actor.name;
+    oppRow.student_branch = actor.branch ?? null;
+    oppRow.student_semester = actor.semester ?? null;
+
+    const bundle = await computeAndPersistOpportunityRecommendations(
+      oppRow,
       client
     );
 
     return {
-      request: mapLearningRequestRow(requestRow),
-      recommendations,
+      request: {
+        ...mapLearningRequestRow(requestRow),
+        opportunityId: oppRow.id,
+      },
+      opportunity: mapOpportunityRowForViewer(oppRow, actor.id, 0),
+      opportunityId: oppRow.id,
+      directRecommendations: bundle.directRecommendations,
+      reciprocalRecommendations: bundle.reciprocalRecommendations,
+      recommendations: bundle.recommendations,
     };
   });
 }
@@ -1196,14 +1072,18 @@ export async function createPeerLearningRequest(
 export async function listMyPeerLearningRequests(
   actor: AuthenticatedUser
 ): Promise<PeerLearningRequestDto[]> {
-  const res = await query<RawLearningRequestRow>(
-    `SELECT *
-     FROM peer_learning_requests
-     WHERE requester_id = $1
-     ORDER BY created_at DESC`,
+  const res = await query<RawLearningRequestRow & { opportunity_id?: string | null }>(
+    `SELECT plr.*, lo.id AS opportunity_id
+     FROM peer_learning_requests plr
+     LEFT JOIN learning_opportunities lo ON lo.legacy_learning_request_id = plr.id
+     WHERE plr.requester_id = $1
+     ORDER BY plr.created_at DESC`,
     [actor.id]
   );
-  return res.rows.map(mapLearningRequestRow);
+  return res.rows.map((row) => ({
+    ...mapLearningRequestRow(row),
+    ...(row.opportunity_id ? { opportunityId: row.opportunity_id } : {}),
+  }));
 }
 
 export async function updatePeerLearningRequestStatus(
@@ -1235,6 +1115,14 @@ export async function updatePeerLearningRequestStatus(
       [status, requestId]
     );
 
+    const oppRes = await client.query<{ id: string; subject_name: string }>(
+      `UPDATE learning_opportunities
+       SET status = 'CANCELLED'
+       WHERE legacy_learning_request_id = $1
+       RETURNING id, subject_name`,
+      [requestId]
+    );
+
     await client.query(
       `UPDATE peer_match_requests
        SET status = 'Cancelled',
@@ -1244,7 +1132,18 @@ export async function updatePeerLearningRequestStatus(
       [requestId]
     );
 
-    return mapLearningRequestRow(updatedRes.rows[0]);
+    if (oppRes.rows[0]) {
+      await cancelOrExpirePendingMatchesForOpportunity(
+        oppRes.rows[0].id,
+        oppRes.rows[0].subject_name,
+        client
+      );
+    }
+
+    return {
+      ...mapLearningRequestRow(updatedRes.rows[0]),
+      ...(oppRes.rows[0]?.id ? { opportunityId: oppRes.rows[0].id } : {}),
+    };
   });
 }
 
@@ -1253,9 +1152,15 @@ export async function getRecommendationsForRequest(
   requestId: string
 ): Promise<{
   request: PeerLearningRequestDto;
+  requestId: string;
+  opportunityId: string;
+  directRecommendations: SanitizedRecommendationCard[];
+  reciprocalRecommendations: SanitizedRecommendationCard[];
   recommendations: SanitizedRecommendationCard[];
 }> {
   return withTransaction(async (client) => {
+    await expireStaleOpportunities(client);
+
     const reqRes = await client.query<RawLearningRequestRow>(
       `SELECT * FROM peer_learning_requests WHERE id = $1 LIMIT 1`,
       [requestId]
@@ -1271,18 +1176,202 @@ export async function getRecommendationsForRequest(
       );
     }
 
-    const matchingInput = await buildMatchingRequestInput(requestRow, client);
-    const recommendations = await persistMatchingSnapshotAndBuildCards(
-      requestRow,
-      matchingInput,
+    const oppRow = await ensureOpportunityForLegacyRequest(requestRow, client);
+    const bundle = await computeAndPersistOpportunityRecommendations(
+      oppRow,
       client
     );
 
     return {
-      request: mapLearningRequestRow(requestRow),
-      recommendations,
+      request: {
+        ...mapLearningRequestRow(requestRow),
+        opportunityId: oppRow.id,
+      },
+      requestId: requestRow.id,
+      opportunityId: oppRow.id,
+      directRecommendations: bundle.directRecommendations,
+      reciprocalRecommendations: bundle.reciprocalRecommendations,
+      recommendations: bundle.recommendations,
     };
   });
+}
+
+export async function listTeachingOpportunitiesFeed(
+  actor: AuthenticatedUser
+): Promise<{
+  opportunities: LearningOpportunityDto[];
+  myOpportunities: LearningOpportunityDto[];
+  interestedStudents: Array<Record<string, unknown>>;
+}> {
+  await expireStaleOpportunities();
+
+  const [discoverableTeachRes, discoverableMutualRes, myTeachRes, myMutualRes, incomingMatchesRes] =
+    await Promise.all([
+      listLearningOpportunities(actor, {
+        type: 'AVAILABLE_TO_TEACH',
+        mine: false,
+        limit: 50,
+      }),
+      listLearningOpportunities(actor, {
+        type: 'MUTUAL_LEARNING',
+        mine: false,
+        limit: 50,
+      }),
+      listLearningOpportunities(actor, {
+        type: 'AVAILABLE_TO_TEACH',
+        mine: true,
+        limit: 50,
+      }),
+      listLearningOpportunities(actor, {
+        type: 'MUTUAL_LEARNING',
+        mine: true,
+        limit: 50,
+      }),
+      query<{
+        id: string;
+        requester_id: string;
+        requester_name: string;
+        requester_branch: string | null;
+        requester_semester: number | null;
+        opportunity_id: string | null;
+        target_opportunity_id: string | null;
+        learning_request_id: string | null;
+        compatibility_score: number;
+        compatibility_band: CompatibilityBand;
+        explanation_reasons: string[] | null;
+        status: PeerMatchStatus;
+        subject_id: string | null;
+        subject_name: string | null;
+        subject_code: string | null;
+        selected_topics: string[] | null;
+        topic_ids: string[] | null;
+        learning_goal: string | null;
+        learning_format: string | null;
+        opportunity_type: OpportunityType | null;
+      }>(
+        `SELECT pmr.id, pmr.requester_id,
+                req_u.name AS requester_name, req_u.branch AS requester_branch,
+                req_u.semester AS requester_semester,
+                pmr.opportunity_id, pmr.target_opportunity_id, pmr.learning_request_id,
+                pmr.compatibility_score, pmr.compatibility_band, pmr.explanation_reasons,
+                pmr.status,
+                COALESCE(src_opp.subject_id, plr.subject_id, tgt_opp.subject_id) AS subject_id,
+                COALESCE(src_opp.subject_name, plr.subject_name, tgt_opp.subject_name) AS subject_name,
+                COALESCE(src_opp.subject_code, plr.subject_code, tgt_opp.subject_code) AS subject_code,
+                COALESCE(src_opp.selected_topics, plr.selected_topics, tgt_opp.selected_topics) AS selected_topics,
+                COALESCE(src_opp.topic_ids, ARRAY[]::TEXT[]) AS topic_ids,
+                COALESCE(src_opp.learning_goal, plr.learning_goal, tgt_opp.learning_goal) AS learning_goal,
+                COALESCE(src_opp.learning_format, plr.learning_format, tgt_opp.learning_format) AS learning_format,
+                src_opp.opportunity_type
+         FROM peer_match_requests pmr
+         JOIN users req_u ON req_u.id = pmr.requester_id
+         LEFT JOIN learning_opportunities src_opp ON src_opp.id = pmr.opportunity_id
+         LEFT JOIN learning_opportunities tgt_opp ON tgt_opp.id = pmr.target_opportunity_id
+         LEFT JOIN peer_learning_requests plr ON plr.id = pmr.learning_request_id
+         WHERE pmr.candidate_id = $1
+           AND pmr.status = 'Pending'
+           AND (pmr.target_opportunity_id IS NOT NULL OR tgt_opp.id IS NULL)
+         ORDER BY pmr.created_at DESC`,
+        [actor.id]
+      ),
+    ]);
+
+  const opportunities = [...discoverableTeachRes.items, ...discoverableMutualRes.items].sort(
+    (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+  );
+  const myOpportunities = [...myTeachRes.items, ...myMutualRes.items].sort(
+    (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+  );
+
+  const interestedStudents: Array<Record<string, unknown>> = [];
+  const seenKeys = new Set<string>();
+
+  for (const row of incomingMatchesRes.rows) {
+    const key = `${row.requester_id}::${row.target_opportunity_id ?? row.opportunity_id ?? ''}`;
+    seenKeys.add(key);
+    interestedStudents.push({
+      id: row.id,
+      studentId: row.requester_id,
+      displayName: row.requester_name,
+      ...(row.requester_branch ? { branch: row.requester_branch } : {}),
+      ...(row.requester_semester != null
+        ? { semester: Number(row.requester_semester) }
+        : {}),
+      opportunityId: row.opportunity_id ?? row.learning_request_id ?? undefined,
+      targetOpportunityId: row.target_opportunity_id ?? undefined,
+      opportunityType: row.opportunity_type ?? 'LOOKING_TO_LEARN',
+      subjectId: row.subject_id ?? null,
+      subjectName: row.subject_name ?? undefined,
+      subjectCode: row.subject_code ?? null,
+      selectedTopics: row.selected_topics ?? [],
+      topicIds: row.topic_ids ?? [],
+      learningGoal: row.learning_goal ?? undefined,
+      learningFormat: row.learning_format ?? undefined,
+      score: Number(row.compatibility_score),
+      band: row.compatibility_band,
+      reasons: row.explanation_reasons ?? [],
+      matchedTopics: row.selected_topics ?? [],
+      matchId: row.id,
+      matchStatus: row.status,
+    });
+  }
+
+  const myActiveTeachIds = myOpportunities
+    .filter((o) => o.status === 'ACTIVE')
+    .map((o) => o.id);
+
+  if (myActiveTeachIds.length > 0) {
+    await withTransaction(async (client) => {
+      const oppRowsRes = await client.query<RawOpportunityRow>(
+        `SELECT lo.*, u.name AS student_name, u.branch AS student_branch, u.semester AS student_semester
+         FROM learning_opportunities lo
+         JOIN users u ON u.id = lo.student_id
+         WHERE lo.id = ANY($1::text[])`,
+        [myActiveTeachIds]
+      );
+      for (const myOppRow of oppRowsRes.rows) {
+        const bundle = await computeAndPersistOpportunityRecommendations(
+          myOppRow,
+          client
+        );
+        for (const rec of bundle.recommendations) {
+          const key = `${rec.candidateId}::${myOppRow.id}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          interestedStudents.push({
+            id: `${myOppRow.id}-${rec.candidateId}`,
+            studentId: rec.candidateId,
+            displayName: rec.displayName,
+            ...(rec.branch ? { branch: rec.branch } : {}),
+            ...(rec.semester != null ? { semester: rec.semester } : {}),
+            opportunityId: myOppRow.id,
+            targetOpportunityId: rec.targetOpportunityId ?? undefined,
+            opportunityType: myOppRow.opportunity_type,
+            subjectId: myOppRow.subject_id ?? null,
+            subjectName: myOppRow.subject_name,
+            subjectCode: myOppRow.subject_code ?? null,
+            selectedTopics: rec.relevantTopics,
+            learningGoal: myOppRow.learning_goal,
+            learningFormat: myOppRow.learning_format,
+            score: rec.score,
+            band: rec.band,
+            reasons: rec.reasons,
+            matchedTopics: rec.matchedTopics,
+            ...(rec.existingMatchId ? { matchId: rec.existingMatchId } : {}),
+            ...(rec.existingMatchStatus
+              ? { matchStatus: rec.existingMatchStatus }
+              : {}),
+          });
+        }
+      }
+    });
+  }
+
+  return {
+    opportunities,
+    myOpportunities,
+    interestedStudents,
+  };
 }
 
 export async function getPublicPeerProfile(
@@ -1450,22 +1539,30 @@ export async function expireStalePendingMatchRequests(
       ? `UPDATE peer_match_requests pmr
          SET status = 'Expired',
              responded_at = NOW()
-         FROM peer_learning_requests plr, users cand_u
-         WHERE pmr.learning_request_id = plr.id
-           AND cand_u.id = pmr.candidate_id
+         FROM users cand_u
+         LEFT JOIN learning_opportunities lo ON TRUE
+         LEFT JOIN peer_learning_requests plr ON TRUE
+         WHERE cand_u.id = pmr.candidate_id
+           AND (lo.id IS NOT DISTINCT FROM pmr.opportunity_id)
+           AND (plr.id IS NOT DISTINCT FROM pmr.learning_request_id)
            AND pmr.status = 'Pending'
            AND pmr.expires_at <= NOW()
            AND (pmr.requester_id = ANY($1::text[]) OR pmr.candidate_id = ANY($1::text[]))
-         RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name, plr.subject_name`
+         RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name,
+                   COALESCE(lo.subject_name, plr.subject_name, 'Peer Study') AS subject_name`
       : `UPDATE peer_match_requests pmr
          SET status = 'Expired',
              responded_at = NOW()
-         FROM peer_learning_requests plr, users cand_u
-         WHERE pmr.learning_request_id = plr.id
-           AND cand_u.id = pmr.candidate_id
+         FROM users cand_u
+         LEFT JOIN learning_opportunities lo ON TRUE
+         LEFT JOIN peer_learning_requests plr ON TRUE
+         WHERE cand_u.id = pmr.candidate_id
+           AND (lo.id IS NOT DISTINCT FROM pmr.opportunity_id)
+           AND (plr.id IS NOT DISTINCT FROM pmr.learning_request_id)
            AND pmr.status = 'Pending'
            AND pmr.expires_at <= NOW()
-         RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name, plr.subject_name`;
+         RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name,
+                   COALESCE(lo.subject_name, plr.subject_name, 'Peer Study') AS subject_name`;
 
     const res = await txClient.query<ExpiredMatchNotificationRow>(
       sql,
@@ -1479,6 +1576,200 @@ export async function expireStalePendingMatchRequests(
   };
 
   return client ? run(client) : withTransaction(run);
+}
+
+async function countActiveCollaborationsForOpportunity(
+  opportunityId: string,
+  client: PoolClient
+): Promise<number> {
+  const res = await client.query<{ cnt: string }>(
+    `SELECT COUNT(*)::TEXT AS cnt
+     FROM peer_collaborations
+     WHERE status = 'Active'
+       AND (opportunity_id = $1 OR target_opportunity_id = $1)`,
+    [opportunityId]
+  );
+  return Number(res.rows[0]?.cnt ?? 0);
+}
+
+function getEffectiveOpportunityLimit(opp: RawOpportunityRow): number | null {
+  if (opp.max_collaborations !== null && opp.max_collaborations !== undefined) {
+    return Number(opp.max_collaborations);
+  }
+  return opp.opportunity_type === 'LOOKING_TO_LEARN' ? 1 : null;
+}
+
+async function buildMatchingInputFromOppRow(
+  oppRow: RawOpportunityRow,
+  client: PoolClient
+): Promise<MatchingRequestInput> {
+  const explicitSlots = parseAvailabilityJson(oppRow.availability_slots);
+  const requesterAvailability =
+    explicitSlots.length > 0
+      ? explicitSlots
+      : await getUserAvailabilitySlots(oppRow.student_id, client);
+
+  return {
+    id: oppRow.id,
+    requesterId: oppRow.student_id,
+    subjectId: oppRow.subject_id,
+    subjectName: oppRow.subject_name,
+    subjectCode: oppRow.subject_code,
+    topicIds: oppRow.topic_ids ?? [],
+    selectedTopics: oppRow.selected_topics ?? [],
+    learningGoal: oppRow.learning_goal,
+    knowledgeLevel: oppRow.current_knowledge_level,
+    preferredMethods: oppRow.preferred_learning_methods ?? [],
+    preferredLanguage: (oppRow.languages && oppRow.languages[0]) || 'English',
+    learningFormat: oppRow.learning_format,
+    mandatoryFormat: Boolean(oppRow.mandatory_format),
+    sessionDurationMinutes: Number(oppRow.session_duration_minutes),
+    requesterAvailability,
+    opportunityType: oppRow.opportunity_type,
+    reverseSubjectId: oppRow.reverse_subject_id,
+    reverseSubjectName: oppRow.reverse_subject_name,
+    reverseSubjectCode: oppRow.reverse_subject_code,
+    reverseTopicIds: oppRow.reverse_topic_ids ?? [],
+    reverseTopics: oppRow.reverse_topics ?? [],
+  };
+}
+
+async function resolveSourceOpportunityForMatch(
+  payload: { learningRequestId?: string; opportunityId?: string },
+  client: PoolClient,
+  lockMode: 'FOR SHARE' | 'FOR UPDATE' = 'FOR SHARE'
+): Promise<RawOpportunityRow> {
+  if (payload.opportunityId?.trim()) {
+    const oppRes = await client.query<RawOpportunityRow>(
+      `SELECT * FROM learning_opportunities WHERE id = $1 ${lockMode}`,
+      [payload.opportunityId.trim()]
+    );
+    const opp = oppRes.rows[0];
+    if (!opp) {
+      throw new NotFoundError('Learning opportunity not found.', 'OPPORTUNITY_NOT_FOUND');
+    }
+    return opp;
+  }
+
+  if (payload.learningRequestId?.trim()) {
+    const reqRes = await client.query<RawLearningRequestRow>(
+      `SELECT * FROM peer_learning_requests WHERE id = $1 ${lockMode}`,
+      [payload.learningRequestId.trim()]
+    );
+    const reqRow = reqRes.rows[0];
+    if (!reqRow) {
+      throw new NotFoundError('Peer learning request not found.', 'REQUEST_NOT_FOUND');
+    }
+    const existingOppRes = await client.query<RawOpportunityRow>(
+      `SELECT * FROM learning_opportunities WHERE legacy_learning_request_id = $1 ${lockMode}`,
+      [reqRow.id]
+    );
+    if (existingOppRes.rows[0]) {
+      return existingOppRes.rows[0];
+    }
+    return ensureOpportunityForLegacyRequest(reqRow, client);
+  }
+
+  throw new BadRequestError(
+    'Either learningRequestId or opportunityId is required.',
+    'VALIDATION_ERROR'
+  );
+}
+
+async function evaluateCandidateMatchForOpportunity(
+  sourceOpp: RawOpportunityRow,
+  matchingInput: MatchingRequestInput,
+  candidateProfile: CandidateEligibilityProfile,
+  blockedIds: ReadonlySet<string>,
+  client: PoolClient
+): Promise<{
+  eligible: boolean;
+  reason?: string;
+  recommendation?: MatchRecommendationOutput;
+  collaborationMode: 'DIRECT' | 'RECIPROCAL';
+}> {
+  if (sourceOpp.opportunity_type === 'MUTUAL_LEARNING') {
+    const baseElig = checkCandidateEligibility(
+      matchingInput,
+      candidateProfile,
+      blockedIds
+    );
+    const requesterProfile = await loadSingleCandidateBaseProfile(
+      sourceOpp.student_id,
+      client
+    );
+    const rec = scoreReciprocalMatch(matchingInput, candidateProfile, {
+      requesterProfile: requesterProfile ?? undefined,
+      requesterTeachLevel:
+        sourceOpp.expertise_level ??
+        requesterProfile?.currentKnowledgeLevel ??
+        sourceOpp.current_knowledge_level,
+      blockedIds,
+    });
+    if (rec) {
+      return {
+        eligible: true,
+        recommendation: rec,
+        collaborationMode: 'RECIPROCAL',
+      };
+    }
+
+    if (
+      candidateProfile.targetOpportunity?.opportunityType === 'AVAILABLE_TO_TEACH' ||
+      !candidateProfile.targetOpportunity
+    ) {
+      const directInput: MatchingRequestInput = {
+        ...matchingInput,
+        opportunityType: 'LOOKING_TO_LEARN',
+      };
+      const directElig = checkCandidateEligibility(
+        directInput,
+        candidateProfile,
+        blockedIds
+      );
+      if (directElig.eligible) {
+        return {
+          eligible: true,
+          recommendation: scoreCandidateMatch(directInput, candidateProfile),
+          collaborationMode: 'DIRECT',
+        };
+      }
+      return {
+        eligible: false,
+        reason: baseElig.eligible
+          ? 'No reciprocal or direct subject/topic compatibility'
+          : baseElig.reason,
+        collaborationMode: 'DIRECT',
+      };
+    }
+
+    return {
+      eligible: false,
+      reason: baseElig.eligible
+        ? 'No reciprocal subject or topic compatibility'
+        : baseElig.reason,
+      collaborationMode: 'RECIPROCAL',
+    };
+  }
+
+  const eligibility = checkCandidateEligibility(
+    matchingInput,
+    candidateProfile,
+    blockedIds
+  );
+  if (!eligibility.eligible) {
+    return {
+      eligible: false,
+      reason: eligibility.reason,
+      collaborationMode: 'DIRECT',
+    };
+  }
+
+  return {
+    eligible: true,
+    recommendation: scoreCandidateMatch(matchingInput, candidateProfile),
+    collaborationMode: 'DIRECT',
+  };
 }
 
 async function assertRequesterEligibleForMatch(
@@ -1528,7 +1819,9 @@ async function assertRequesterEligibleForMatch(
 export async function createPeerMatchRequest(
   actor: AuthenticatedUser,
   payload: {
-    learningRequestId: string;
+    learningRequestId?: string;
+    opportunityId?: string;
+    targetOpportunityId?: string;
     candidateId: string;
     note?: string;
   }
@@ -1542,48 +1835,119 @@ export async function createPeerMatchRequest(
 
   try {
     return await withTransaction(async (client) => {
+      await expireStaleOpportunities(client);
       await expireStalePendingMatchRequests(client, [actor.id, payload.candidateId]);
 
-      const reqRes = await client.query<RawLearningRequestRow>(
-        `SELECT * FROM peer_learning_requests WHERE id = $1 FOR SHARE`,
-        [payload.learningRequestId]
+      const sourceOpp = await resolveSourceOpportunityForMatch(
+        payload,
+        client,
+        'FOR SHARE'
       );
-      const learningRequest = reqRes.rows[0];
-      if (!learningRequest) {
-        throw new NotFoundError('Peer learning request not found.', 'REQUEST_NOT_FOUND');
-      }
-      if (learningRequest.requester_id !== actor.id) {
+      if (sourceOpp.student_id !== actor.id) {
         throw new ForbiddenError(
-          'You can only send match requests for your own learning requests.',
+          'You can only send match requests for your own learning requests or opportunities.',
           'FORBIDDEN'
         );
       }
-      if (learningRequest.status !== 'OPEN') {
+      if (sourceOpp.status !== 'ACTIVE') {
         throw new ConflictError(
-          'This learning request is no longer open for new matches.',
+          'This learning opportunity is no longer active for new matches.',
+          'REQUEST_NOT_OPEN'
+        );
+      }
+      if (
+        sourceOpp.expires_at != null &&
+        new Date(sourceOpp.expires_at).getTime() <= Date.now()
+      ) {
+        throw new ConflictError(
+          'This learning opportunity has expired.',
           'REQUEST_NOT_OPEN'
         );
       }
 
-      const candidateProfile = await loadCandidateProfileById(
-        payload.candidateId,
-        learningRequest.id,
-        client
-      );
-      if (!candidateProfile) {
+      const [requesterBaseProfile, candidateBaseProfile] = await Promise.all([
+        loadSingleCandidateBaseProfile(actor.id, client),
+        loadSingleCandidateBaseProfile(payload.candidateId, client),
+      ]);
+      if (!candidateBaseProfile) {
         throw new NotFoundError('Candidate student was not found.', 'CANDIDATE_NOT_FOUND');
       }
 
-      const matchingInput = await buildMatchingRequestInput(learningRequest, client);
+      if (
+        requesterBaseProfile?.maxActiveCollaborations != null &&
+        (requesterBaseProfile.activeCollaborationsCount ?? 0) >=
+          requesterBaseProfile.maxActiveCollaborations
+      ) {
+        throw new ConflictError(
+          'You have reached your maximum active collaborations limit.',
+          'CAPACITY_REACHED'
+        );
+      }
+
+      const sourceLimit = getEffectiveOpportunityLimit(sourceOpp);
+      if (sourceLimit != null) {
+        const activeForSource = await countActiveCollaborationsForOpportunity(
+          sourceOpp.id,
+          client
+        );
+        if (activeForSource >= sourceLimit) {
+          throw new ConflictError(
+            'This opportunity has reached its maximum collaboration capacity.',
+            'CONFLICTING_ACTIVE_MATCH'
+          );
+        }
+      }
+
+      let targetOppRow: RawOpportunityRow | null = null;
+      if (payload.targetOpportunityId?.trim()) {
+        const targetRes = await client.query<RawOpportunityRow>(
+          `SELECT * FROM learning_opportunities WHERE id = $1 FOR SHARE`,
+          [payload.targetOpportunityId.trim()]
+        );
+        targetOppRow = targetRes.rows[0] ?? null;
+        if (!targetOppRow) {
+          throw new ConflictError(
+            'Target opportunity is no longer available.',
+            'STALE_RECOMMENDATION'
+          );
+        }
+        if (targetOppRow.student_id !== payload.candidateId) {
+          throw new BadRequestError(
+            'targetOpportunityId does not belong to the specified candidateId.',
+            'VALIDATION_ERROR'
+          );
+        }
+      }
+
+      const targetActiveCount = targetOppRow
+        ? await countActiveCollaborationsForOpportunity(targetOppRow.id, client)
+        : 0;
+
+      const candidateProfile: CandidateEligibilityProfile = targetOppRow
+        ? {
+            ...candidateBaseProfile,
+            targetOpportunity: opportunityRowToCandidateOpp(
+              targetOppRow,
+              targetActiveCount
+            ),
+          }
+        : candidateBaseProfile;
+
+      const matchingInput = await buildMatchingInputFromOppRow(sourceOpp, client);
       const blockedIds = await getBidirectionalBlockedIds(actor.id, client);
 
-      const eligibility = checkCandidateEligibility(
+      const evaluation = await evaluateCandidateMatchForOpportunity(
+        sourceOpp,
         matchingInput,
         candidateProfile,
-        blockedIds
+        blockedIds,
+        client
       );
-      if (!eligibility.eligible) {
-        throw new ConflictError(eligibility.reason, 'STALE_RECOMMENDATION');
+      if (!evaluation.eligible || !evaluation.recommendation) {
+        throw new ConflictError(
+          evaluation.reason ?? 'Candidate is no longer eligible for this match.',
+          'STALE_RECOMMENDATION'
+        );
       }
 
       const dupRes = await client.query<{ id: string }>(
@@ -1591,37 +1955,42 @@ export async function createPeerMatchRequest(
          FROM peer_match_requests
          WHERE requester_id = $1
            AND candidate_id = $2
-           AND learning_request_id = $3
+           AND opportunity_id = $3
+           AND COALESCE(target_opportunity_id, '') = COALESCE($4, '')
            AND status = 'Pending'
          LIMIT 1`,
-        [actor.id, payload.candidateId, learningRequest.id]
+        [actor.id, payload.candidateId, sourceOpp.id, targetOppRow?.id ?? null]
       );
       if ((dupRes.rowCount ?? 0) > 0) {
         throw new ConflictError(
-          'A pending match request already exists for this candidate and learning request.',
+          'A pending match request already exists for this candidate and opportunity.',
           'DUPLICATE_MATCH_REQUEST'
         );
       }
 
-      const rec = scoreCandidateMatch(matchingInput, candidateProfile);
+      const rec = evaluation.recommendation;
       const matchId = `pmr-${randomUUID()}`;
       const insertRes = await client.query<RawMatchRequestRow>(
         `INSERT INTO peer_match_requests (
            id, requester_id, candidate_id, learning_request_id,
+           opportunity_id, target_opportunity_id,
            compatibility_score, compatibility_band, criterion_scores,
            explanation_reasons, status, note, expires_at
          )
          VALUES (
            $1, $2, $3, $4,
-           $5, $6, $7::jsonb,
-           $8, 'Pending', $9, NOW() + INTERVAL '7 days'
+           $5, $6,
+           $7, $8, $9::jsonb,
+           $10, 'Pending', $11, NOW() + INTERVAL '7 days'
          )
          RETURNING *`,
         [
           matchId,
           actor.id,
           payload.candidateId,
-          learningRequest.id,
+          sourceOpp.legacy_learning_request_id ?? null,
+          sourceOpp.id,
+          targetOppRow?.id ?? null,
           rec.score,
           rec.band,
           JSON.stringify(rec.criterionScores),
@@ -1635,16 +2004,18 @@ export async function createPeerMatchRequest(
           userId: payload.candidateId,
           type: 'MATCH_REQUEST_RECEIVED',
           title: 'New Peer Match Request',
-          description: `${actor.name} invited you to collaborate on ${learningRequest.subject_name}.`,
-          message: `${actor.name} invited you to collaborate on ${learningRequest.subject_name}.`,
+          description: `${actor.name} invited you to collaborate on ${sourceOpp.subject_name}.`,
+          message: `${actor.name} invited you to collaborate on ${sourceOpp.subject_name}.`,
           relatedEntityType: 'match_request',
           relatedEntityId: matchId,
           dedupKey: `match-received:${matchId}`,
           actionPath: `/student/peer-connect?tab=requests&matchId=${matchId}`,
           metadata: {
             matchRequestId: matchId,
-            learningRequestId: learningRequest.id,
-            subjectName: learningRequest.subject_name,
+            learningRequestId: sourceOpp.legacy_learning_request_id ?? undefined,
+            opportunityId: sourceOpp.id,
+            targetOpportunityId: targetOppRow?.id ?? undefined,
+            subjectName: sourceOpp.subject_name,
           },
         },
         client
@@ -1656,14 +2027,14 @@ export async function createPeerMatchRequest(
           requester_name: actor.name,
           requester_branch: actor.branch ?? null,
           requester_semester: actor.semester ?? null,
-          candidate_name: candidateProfile.displayName,
-          candidate_branch: candidateProfile.branch ?? null,
-          candidate_semester: candidateProfile.semester ?? null,
-          subject_name: learningRequest.subject_name,
-          subject_code: learningRequest.subject_code,
-          selected_topics: learningRequest.selected_topics,
-          learning_goal: learningRequest.learning_goal,
-          learning_format: learningRequest.learning_format,
+          candidate_name: candidateBaseProfile.displayName,
+          candidate_branch: candidateBaseProfile.branch ?? null,
+          candidate_semester: candidateBaseProfile.semester ?? null,
+          subject_name: sourceOpp.subject_name,
+          subject_code: sourceOpp.subject_code,
+          selected_topics: sourceOpp.selected_topics,
+          learning_goal: sourceOpp.learning_goal,
+          learning_format: sourceOpp.learning_format,
         },
         actor.id
       );
@@ -1672,10 +2043,11 @@ export async function createPeerMatchRequest(
     if (
       isPgError(err) &&
       err.code === '23505' &&
-      err.constraint === 'idx_peer_match_unique_pending'
+      (err.constraint === 'idx_peer_match_unique_pending' ||
+        err.constraint === 'idx_peer_match_unique_pending_opp')
     ) {
       throw new ConflictError(
-        'A pending match request already exists for this candidate and learning request.',
+        'A pending match request already exists for this candidate and opportunity.',
         'DUPLICATE_MATCH_REQUEST'
       );
     }
@@ -1686,6 +2058,7 @@ export async function createPeerMatchRequest(
 export async function listMyPeerMatches(
   actor: AuthenticatedUser
 ): Promise<PeerMatchesOverviewDto> {
+  await expireStaleOpportunities();
   await expireStalePendingMatchRequests(undefined, [actor.id]);
 
   const [matchesRes, blocksRes] = await Promise.all([
@@ -1693,11 +2066,16 @@ export async function listMyPeerMatches(
       `SELECT pmr.*,
               req_u.name AS requester_name, req_u.branch AS requester_branch, req_u.semester AS requester_semester,
               cand_u.name AS candidate_name, cand_u.branch AS candidate_branch, cand_u.semester AS candidate_semester,
-              plr.subject_name, plr.subject_code, plr.selected_topics, plr.learning_goal, plr.learning_format
+              COALESCE(lo.subject_name, plr.subject_name) AS subject_name,
+              COALESCE(lo.subject_code, plr.subject_code) AS subject_code,
+              COALESCE(lo.selected_topics, plr.selected_topics) AS selected_topics,
+              COALESCE(lo.learning_goal, plr.learning_goal) AS learning_goal,
+              COALESCE(lo.learning_format, plr.learning_format) AS learning_format
        FROM peer_match_requests pmr
        JOIN users req_u ON req_u.id = pmr.requester_id
        JOIN users cand_u ON cand_u.id = pmr.candidate_id
-       JOIN peer_learning_requests plr ON plr.id = pmr.learning_request_id
+       LEFT JOIN learning_opportunities lo ON lo.id = pmr.opportunity_id
+       LEFT JOIN peer_learning_requests plr ON plr.id = pmr.learning_request_id
        WHERE pmr.requester_id = $1 OR pmr.candidate_id = $1
        ORDER BY pmr.created_at DESC`,
       [actor.id]
@@ -1731,8 +2109,18 @@ export async function respondToPeerMatch(
   const outcome = await withTransaction<
     { expired: true } | { expired: false; match: PeerMatchRequestDto }
   >(async (client) => {
-    const lookupRes = await client.query<{ id: string; learning_request_id: string }>(
-      `SELECT id, learning_request_id FROM peer_match_requests WHERE id = $1`,
+    const lookupRes = await client.query<{
+      id: string;
+      learning_request_id: string | null;
+      opportunity_id: string | null;
+      target_opportunity_id: string | null;
+      requester_id: string;
+      candidate_id: string;
+    }>(
+      `SELECT id, learning_request_id, opportunity_id, target_opportunity_id,
+              requester_id, candidate_id
+       FROM peer_match_requests
+       WHERE id = $1`,
       [matchId]
     );
     const lookup = lookupRes.rows[0];
@@ -1740,15 +2128,28 @@ export async function respondToPeerMatch(
       throw new NotFoundError('Match request not found.', 'MATCH_REQUEST_NOT_FOUND');
     }
 
-    // Lock parent learning request first to serialize competing Accept calls without deadlocks.
-    const reqLockRes = await client.query<RawLearningRequestRow>(
-      `SELECT * FROM peer_learning_requests WHERE id = $1 FOR UPDATE`,
-      [lookup.learning_request_id]
-    );
-    const learningRequest = reqLockRes.rows[0];
-    if (!learningRequest) {
-      throw new NotFoundError('Parent peer learning request not found.', 'REQUEST_NOT_FOUND');
+    // Lock opportunities & parent learning request in deterministic ID order to serialize competing Accepts cleanly.
+    const oppIdsToLock = [lookup.opportunity_id, lookup.target_opportunity_id]
+      .filter((id): id is string => Boolean(id))
+      .sort();
+    if (oppIdsToLock.length > 0) {
+      await client.query(
+        `SELECT id FROM learning_opportunities WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE`,
+        [oppIdsToLock]
+      );
     }
+    if (lookup.learning_request_id) {
+      await client.query(
+        `SELECT id FROM peer_learning_requests WHERE id = $1 FOR UPDATE`,
+        [lookup.learning_request_id]
+      );
+    }
+
+    const sortedUsers = [lookup.requester_id, lookup.candidate_id].sort();
+    await client.query(
+      `SELECT id FROM users WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE`,
+      [sortedUsers]
+    );
 
     const matchLockRes = await client.query<RawMatchRequestRow>(
       `SELECT *, (expires_at <= NOW()) AS is_expired
@@ -1783,7 +2184,6 @@ export async function respondToPeerMatch(
     }
 
     if (matchRow.status === 'Pending' && matchRow.is_expired) {
-      // Commit expiration + notification before throwing 409 MATCH_REQUEST_EXPIRED.
       await expireStalePendingMatchRequests(client, [
         matchRow.requester_id,
         matchRow.candidate_id,
@@ -1798,65 +2198,124 @@ export async function respondToPeerMatch(
       );
     }
 
+    await expireStaleOpportunities(client);
     await expireStalePendingMatchRequests(client, [
       matchRow.requester_id,
       matchRow.candidate_id,
     ]);
 
+    const sourceOpp = await resolveSourceOpportunityForMatch(
+      {
+        opportunityId: matchRow.opportunity_id ?? undefined,
+        learningRequestId: matchRow.learning_request_id ?? undefined,
+      },
+      client,
+      'FOR UPDATE'
+    );
+
     let updatedRow: RawMatchRequestRow;
 
     if (action === 'Accept') {
-      if (learningRequest.status !== 'OPEN') {
+      if (sourceOpp.status !== 'ACTIVE') {
         throw new ConflictError(
-          'Learning request is no longer open.',
+          'Learning opportunity is no longer active.',
           'INVALID_STATUS_TRANSITION'
         );
       }
-
-      const conflictingRes = await client.query<{ id: string }>(
-        `SELECT id
-         FROM peer_match_requests
-         WHERE learning_request_id = $1
-           AND status = 'Accepted'
-         LIMIT 1`,
-        [learningRequest.id]
-      );
-      if ((conflictingRes.rowCount ?? 0) > 0) {
+      if (
+        sourceOpp.expires_at != null &&
+        new Date(sourceOpp.expires_at).getTime() <= Date.now()
+      ) {
         throw new ConflictError(
-          'Another match has already been accepted for this learning request.',
-          'CONFLICTING_ACTIVE_MATCH'
+          'Learning opportunity has expired.',
+          'STALE_RECOMMENDATION'
         );
       }
 
-      const requesterInfo = await assertRequesterEligibleForMatch(
-        matchRow.requester_id,
-        client
-      );
-      const candidateProfile = await loadCandidateProfileById(
-        matchRow.candidate_id,
-        learningRequest.id,
-        client
-      );
-      const matchingInput = await buildMatchingRequestInput(learningRequest, client);
-      const blockedIds = await getBidirectionalBlockedIds(
-        matchRow.requester_id,
-        client
-      );
+      let targetOppRow: RawOpportunityRow | null = null;
+      if (matchRow.target_opportunity_id) {
+        const tgtRes = await client.query<RawOpportunityRow>(
+          `SELECT * FROM learning_opportunities WHERE id = $1 FOR UPDATE`,
+          [matchRow.target_opportunity_id]
+        );
+        targetOppRow = tgtRes.rows[0] ?? null;
+        if (!targetOppRow) {
+          throw new ConflictError(
+            'Target opportunity no longer exists.',
+            'STALE_RECOMMENDATION'
+          );
+        }
+      }
 
-      if (!candidateProfile) {
+      const [requesterInfo, requesterBaseProfile, candidateBaseProfile] =
+        await Promise.all([
+          assertRequesterEligibleForMatch(matchRow.requester_id, client),
+          loadSingleCandidateBaseProfile(matchRow.requester_id, client),
+          loadSingleCandidateBaseProfile(matchRow.candidate_id, client),
+        ]);
+
+      if (!candidateBaseProfile) {
         throw new ConflictError(
           'Candidate account no longer exists.',
           'STALE_RECOMMENDATION'
         );
       }
 
-      const eligibility = checkCandidateEligibility(
+      if (
+        requesterBaseProfile?.maxActiveCollaborations != null &&
+        (requesterBaseProfile.activeCollaborationsCount ?? 0) >=
+          requesterBaseProfile.maxActiveCollaborations
+      ) {
+        throw new ConflictError(
+          'Requester has reached their maximum active collaborations limit.',
+          'CONFLICTING_ACTIVE_MATCH'
+        );
+      }
+
+      const sourceActiveCount = await countActiveCollaborationsForOpportunity(
+        sourceOpp.id,
+        client
+      );
+      const sourceLimit = getEffectiveOpportunityLimit(sourceOpp);
+      if (sourceLimit != null && sourceActiveCount >= sourceLimit) {
+        throw new ConflictError(
+          'This learning opportunity has reached its maximum collaboration capacity.',
+          'CONFLICTING_ACTIVE_MATCH'
+        );
+      }
+
+      const targetActiveCount = targetOppRow
+        ? await countActiveCollaborationsForOpportunity(targetOppRow.id, client)
+        : 0;
+
+      const candidateProfile: CandidateEligibilityProfile = targetOppRow
+        ? {
+            ...candidateBaseProfile,
+            targetOpportunity: opportunityRowToCandidateOpp(
+              targetOppRow,
+              targetActiveCount
+            ),
+          }
+        : candidateBaseProfile;
+
+      const matchingInput = await buildMatchingInputFromOppRow(sourceOpp, client);
+      const blockedIds = await getBidirectionalBlockedIds(
+        matchRow.requester_id,
+        client
+      );
+
+      const evaluation = await evaluateCandidateMatchForOpportunity(
+        sourceOpp,
         matchingInput,
         candidateProfile,
-        blockedIds
+        blockedIds,
+        client
       );
-      if (!eligibility.eligible) {
-        throw new ConflictError(eligibility.reason, 'STALE_RECOMMENDATION');
+      if (!evaluation.eligible) {
+        throw new ConflictError(
+          evaluation.reason ?? 'Match is no longer eligible.',
+          'STALE_RECOMMENDATION'
+        );
       }
 
       const acceptRes = await client.query<RawMatchRequestRow>(
@@ -1873,53 +2332,100 @@ export async function respondToPeerMatch(
       await client.query(
         `INSERT INTO peer_collaborations (
            id, match_request_id, learning_request_id,
+           opportunity_id, target_opportunity_id, collaboration_mode,
            requester_id, candidate_id, subject_id, subject_name,
            topics, learning_goal, status
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Active')`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Active')`,
         [
           collaborationId,
           matchId,
-          learningRequest.id,
+          sourceOpp.legacy_learning_request_id ?? null,
+          sourceOpp.id,
+          targetOppRow?.id ?? null,
+          evaluation.collaborationMode,
           matchRow.requester_id,
           matchRow.candidate_id,
-          learningRequest.subject_id,
-          learningRequest.subject_name,
-          learningRequest.selected_topics ?? [],
-          learningRequest.learning_goal ?? '',
+          sourceOpp.subject_id,
+          sourceOpp.subject_name,
+          sourceOpp.selected_topics ?? [],
+          sourceOpp.learning_goal ?? '',
         ]
       );
 
-      const expiredCompetingRes = await client.query<ExpiredMatchNotificationRow>(
-        `UPDATE peer_match_requests pmr
-         SET status = 'Expired',
-             responded_at = NOW()
-         FROM users cand_u
-         WHERE pmr.learning_request_id = $1
-           AND pmr.id <> $2
-           AND pmr.status = 'Pending'
-           AND cand_u.id = pmr.candidate_id
-         RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name, $3::text AS subject_name`,
-        [learningRequest.id, matchId, learningRequest.subject_name]
-      );
-      if (expiredCompetingRes.rows.length > 0) {
-        await emitExpiredMatchNotifications(expiredCompetingRes.rows, client);
+      // Mark source opportunity FULFILLED & expire competing pending requests ONLY if capacity reached
+      if (sourceLimit != null && sourceActiveCount + 1 >= sourceLimit) {
+        await client.query(
+          `UPDATE learning_opportunities SET status = 'FULFILLED' WHERE id = $1`,
+          [sourceOpp.id]
+        );
+        if (sourceOpp.legacy_learning_request_id) {
+          await client.query(
+            `UPDATE peer_learning_requests SET status = 'MATCHED' WHERE id = $1`,
+            [sourceOpp.legacy_learning_request_id]
+          );
+        }
+        const expiredCompetingSource =
+          await client.query<ExpiredMatchNotificationRow>(
+            `UPDATE peer_match_requests pmr
+             SET status = 'Expired',
+                 responded_at = NOW()
+             FROM users cand_u
+             WHERE (pmr.opportunity_id = $1 OR pmr.target_opportunity_id = $1)
+               AND pmr.id <> $2
+               AND pmr.status = 'Pending'
+               AND cand_u.id = pmr.candidate_id
+             RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name, $3::text AS subject_name`,
+            [sourceOpp.id, matchId, sourceOpp.subject_name]
+          );
+        if (expiredCompetingSource.rows.length > 0) {
+          await emitExpiredMatchNotifications(expiredCompetingSource.rows, client);
+        }
       }
 
-      await client.query(
-        `UPDATE peer_learning_requests
-         SET status = 'MATCHED'
-         WHERE id = $1`,
-        [learningRequest.id]
-      );
+      // Mark target opportunity FULFILLED & expire competing pending requests ONLY if its explicit capacity reached
+      if (targetOppRow) {
+        const targetLimit = getEffectiveOpportunityLimit(targetOppRow);
+        if (targetLimit != null && targetActiveCount + 1 >= targetLimit) {
+          await client.query(
+            `UPDATE learning_opportunities SET status = 'FULFILLED' WHERE id = $1`,
+            [targetOppRow.id]
+          );
+          if (targetOppRow.legacy_learning_request_id) {
+            await client.query(
+              `UPDATE peer_learning_requests SET status = 'MATCHED' WHERE id = $1`,
+              [targetOppRow.legacy_learning_request_id]
+            );
+          }
+          const expiredCompetingTarget =
+            await client.query<ExpiredMatchNotificationRow>(
+              `UPDATE peer_match_requests pmr
+               SET status = 'Expired',
+                   responded_at = NOW()
+               FROM users cand_u
+               WHERE (pmr.opportunity_id = $1 OR pmr.target_opportunity_id = $1)
+                 AND pmr.id <> $2
+                 AND pmr.status = 'Pending'
+                 AND cand_u.id = pmr.candidate_id
+               RETURNING pmr.id, pmr.requester_id, cand_u.name AS candidate_name, $3::text AS subject_name`,
+              [targetOppRow.id, matchId, targetOppRow.subject_name]
+            );
+          if (expiredCompetingTarget.rows.length > 0) {
+            await emitExpiredMatchNotifications(
+              expiredCompetingTarget.rows,
+              client
+            );
+          }
+        }
+      }
 
       await createNotification(
         {
           userId: matchRow.requester_id,
           type: 'MATCH_REQUEST_ACCEPTED',
           title: 'Peer Match Accepted',
-          description: `${actor.name} accepted your collaboration request for ${learningRequest.subject_name}.`,
-          message: `${actor.name} accepted your collaboration request for ${learningRequest.subject_name}.`,
+          description: `${actor.name} accepted your collaboration request for ${sourceOpp.subject_name}.`,
+          message: `${actor.name} accepted your collaboration request for ${sourceOpp.subject_name}.`,
           relatedEntityType: 'match_request',
           relatedEntityId: matchId,
           dedupKey: `match-accepted:${matchId}`,
@@ -1927,14 +2433,16 @@ export async function respondToPeerMatch(
           metadata: {
             matchRequestId: matchId,
             collaborationId,
-            subjectName: learningRequest.subject_name,
+            opportunityId: sourceOpp.id,
+            targetOpportunityId: targetOppRow?.id ?? undefined,
+            subjectName: sourceOpp.subject_name,
           },
         },
         client
       );
 
       const participants: Array<{ id: string; peerName: string }> = [
-        { id: matchRow.requester_id, peerName: candidateProfile.displayName },
+        { id: matchRow.requester_id, peerName: candidateBaseProfile.displayName },
         { id: matchRow.candidate_id, peerName: requesterInfo.name },
       ];
       for (const participant of participants) {
@@ -1943,8 +2451,8 @@ export async function respondToPeerMatch(
             userId: participant.id,
             type: 'COLLABORATION_ACTIVATED',
             title: 'Collaboration Activated',
-            description: `Your collaboration with ${participant.peerName} for ${learningRequest.subject_name} is now active.`,
-            message: `Your collaboration with ${participant.peerName} for ${learningRequest.subject_name} is now active.`,
+            description: `Your collaboration with ${participant.peerName} for ${sourceOpp.subject_name} is now active.`,
+            message: `Your collaboration with ${participant.peerName} for ${sourceOpp.subject_name} is now active.`,
             relatedEntityType: 'collaboration',
             relatedEntityId: collaborationId,
             dedupKey: `collab-activated:${collaborationId}:${participant.id}`,
@@ -1952,7 +2460,8 @@ export async function respondToPeerMatch(
             metadata: {
               collaborationId,
               matchRequestId: matchId,
-              subjectName: learningRequest.subject_name,
+              opportunityId: sourceOpp.id,
+              subjectName: sourceOpp.subject_name,
             },
           },
           client
@@ -1974,16 +2483,17 @@ export async function respondToPeerMatch(
           userId: matchRow.requester_id,
           type: 'MATCH_REQUEST_DECLINED',
           title: 'Peer Match Declined',
-          description: `${actor.name} declined your collaboration request for ${learningRequest.subject_name}.`,
-          message: `${actor.name} declined your collaboration request for ${learningRequest.subject_name}.`,
+          description: `${actor.name} declined your collaboration request for ${sourceOpp.subject_name}.`,
+          message: `${actor.name} declined your collaboration request for ${sourceOpp.subject_name}.`,
           relatedEntityType: 'match_request',
           relatedEntityId: matchId,
           dedupKey: `match-declined:${matchId}`,
           actionPath: `/student/peer-connect?tab=requests&matchId=${matchId}`,
           metadata: {
             matchRequestId: matchId,
-            learningRequestId: learningRequest.id,
-            subjectName: learningRequest.subject_name,
+            learningRequestId: sourceOpp.legacy_learning_request_id ?? undefined,
+            opportunityId: sourceOpp.id,
+            subjectName: sourceOpp.subject_name,
           },
         },
         client
@@ -2012,16 +2522,17 @@ export async function respondToPeerMatch(
           userId: matchRow.candidate_id,
           type: 'MATCH_REQUEST_CANCELLED',
           title: 'Peer Match Request Cancelled',
-          description: `${actor.name} cancelled the collaboration request for ${learningRequest.subject_name}.`,
-          message: `${actor.name} cancelled the collaboration request for ${learningRequest.subject_name}.`,
+          description: `${actor.name} cancelled the collaboration request for ${sourceOpp.subject_name}.`,
+          message: `${actor.name} cancelled the collaboration request for ${sourceOpp.subject_name}.`,
           relatedEntityType: 'match_request',
           relatedEntityId: matchId,
           dedupKey: `match-cancelled:${matchId}`,
           actionPath: `/student/peer-connect?tab=requests&matchId=${matchId}`,
           metadata: {
             matchRequestId: matchId,
-            learningRequestId: learningRequest.id,
-            subjectName: learningRequest.subject_name,
+            learningRequestId: sourceOpp.legacy_learning_request_id ?? undefined,
+            opportunityId: sourceOpp.id,
+            subjectName: sourceOpp.subject_name,
           },
         },
         client
@@ -2032,11 +2543,16 @@ export async function respondToPeerMatch(
       `SELECT pmr.*,
               req_u.name AS requester_name, req_u.branch AS requester_branch, req_u.semester AS requester_semester,
               cand_u.name AS candidate_name, cand_u.branch AS candidate_branch, cand_u.semester AS candidate_semester,
-              plr.subject_name, plr.subject_code, plr.selected_topics, plr.learning_goal, plr.learning_format
+              COALESCE(lo.subject_name, plr.subject_name) AS subject_name,
+              COALESCE(lo.subject_code, plr.subject_code) AS subject_code,
+              COALESCE(lo.selected_topics, plr.selected_topics) AS selected_topics,
+              COALESCE(lo.learning_goal, plr.learning_goal) AS learning_goal,
+              COALESCE(lo.learning_format, plr.learning_format) AS learning_format
        FROM peer_match_requests pmr
        JOIN users req_u ON req_u.id = pmr.requester_id
        JOIN users cand_u ON cand_u.id = pmr.candidate_id
-       JOIN peer_learning_requests plr ON plr.id = pmr.learning_request_id
+       LEFT JOIN learning_opportunities lo ON lo.id = pmr.opportunity_id
+       LEFT JOIN peer_learning_requests plr ON plr.id = pmr.learning_request_id
        WHERE pmr.id = $1`,
       [updatedRow.id]
     );

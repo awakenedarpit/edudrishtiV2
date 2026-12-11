@@ -20,6 +20,21 @@ export type LearningFormat =
   | 'One-to-one'
   | 'Hybrid';
 
+export type OpportunityType =
+  | 'LOOKING_TO_LEARN'
+  | 'AVAILABLE_TO_TEACH'
+  | 'MUTUAL_LEARNING';
+
+export type OpportunityStatus =
+  | 'DRAFT'
+  | 'ACTIVE'
+  | 'PAUSED'
+  | 'FULFILLED'
+  | 'EXPIRED'
+  | 'CANCELLED';
+
+export type RecommendationType = 'DIRECT' | 'RECIPROCAL';
+
 export interface AvailabilitySlotInput {
   dayOfWeek: number; // 0 = Sun .. 6 = Sat
   startMinute: number; // 0 .. 1439
@@ -31,10 +46,42 @@ export interface TeachTopicEntry {
   subjectId?: string;
   subjectCode?: string;
   subjectName: string;
+  topicIds?: string[];
   topics: string[];
   relatedTopics?: string[];
   maxTeachLevel?: KnowledgeLevel;
   goals?: string[];
+}
+
+export interface DiscoverableOpportunityCandidate {
+  opportunityId: string;
+  studentId: string;
+  opportunityType: OpportunityType;
+  subjectId?: string | null;
+  subjectCode?: string | null;
+  subjectName: string;
+  topicIds: string[];
+  selectedTopics: string[];
+  reverseSubjectId?: string | null;
+  reverseSubjectCode?: string | null;
+  reverseSubjectName?: string | null;
+  reverseTopicIds?: string[];
+  reverseTopics?: string[];
+  learningGoal: string;
+  knowledgeLevel: KnowledgeLevel;
+  expertiseLevel?: KnowledgeLevel | null;
+  teachingCapabilities: string[];
+  preferredLearningMethods: string[];
+  languages: string[];
+  learningFormat: string;
+  mandatoryFormat: boolean;
+  availabilitySlots: AvailabilitySlotInput[];
+  sessionDurationMinutes: number;
+  maxCollaborations: number | null;
+  activeOpportunityCollaborations: number;
+  status: OpportunityStatus;
+  expiresAt: string | Date | null;
+  discoverable: boolean;
 }
 
 export interface CandidateEligibilityProfile {
@@ -58,6 +105,11 @@ export interface CandidateEligibilityProfile {
   completedCollaborations: number;
   availabilitySlots: AvailabilitySlotInput[];
   hasConflictingActiveMatch?: boolean;
+  maxActiveCollaborations?: number | null;
+  activeCollaborationsCount?: number;
+  learnTopicsStructured?: TeachTopicEntry[];
+  learnTopics?: string[];
+  targetOpportunity?: DiscoverableOpportunityCandidate;
 }
 
 export interface MatchingRequestInput {
@@ -66,6 +118,7 @@ export interface MatchingRequestInput {
   subjectId?: string | null;
   subjectName: string;
   subjectCode?: string | null;
+  topicIds?: string[];
   selectedTopics: string[];
   learningGoal: string;
   knowledgeLevel: KnowledgeLevel;
@@ -75,6 +128,12 @@ export interface MatchingRequestInput {
   mandatoryFormat: boolean;
   sessionDurationMinutes: number;
   requesterAvailability: AvailabilitySlotInput[];
+  opportunityType?: OpportunityType;
+  reverseSubjectId?: string | null;
+  reverseSubjectName?: string | null;
+  reverseSubjectCode?: string | null;
+  reverseTopics?: string[];
+  reverseTopicIds?: string[];
 }
 
 export interface CriterionBreakdown {
@@ -109,6 +168,30 @@ export interface MatchRecommendationOutput {
   overlappingMinutes: number;
   overlapSummary: string;
   algorithmVersion: 'smart-peer-connect-v1';
+  targetOpportunityId?: string;
+  recommendationType?: RecommendationType;
+  forwardScore?: number;
+  reverseScore?: number;
+  reciprocalSummary?: {
+    theyTeachYou: string[];
+    youTeachThem: string[];
+  };
+  candidateCanTeach?: string[];
+  candidateWantsToLearn?: string[];
+}
+
+export interface ReciprocalMatchOptions {
+  requesterTeachTopics?: TeachTopicEntry[];
+  requesterTeachLevel?: KnowledgeLevel;
+  requesterProfile?: Partial<CandidateEligibilityProfile>;
+  candidateTeachOpportunity?: DiscoverableOpportunityCandidate;
+  candidateLearnOpportunity?: DiscoverableOpportunityCandidate;
+  blockedIds?: ReadonlySet<string> | readonly string[];
+  nowMs?: number;
+}
+
+export interface RankPeerCandidatesOptions extends ReciprocalMatchOptions {
+  nowMs?: number;
 }
 
 export type EligibilityResult =
@@ -861,10 +944,183 @@ export interface SubjectTopicEvaluation {
   limitations: string[];
 }
 
+function normalizeTopicId(id: string): string {
+  return id.trim();
+}
+
+function buildRequestedTopicDescriptors(
+  selectedTopics: readonly string[],
+  topicIds?: readonly string[],
+): Array<{ label: string; topicId?: string }> {
+  const descriptors: Array<{ label: string; topicId?: string }> = [];
+  const seenKeys = new Set<string>();
+  const maxLen = Math.max(selectedTopics.length, topicIds?.length ?? 0);
+
+  for (let i = 0; i < maxLen; i += 1) {
+    const rawLabel = selectedTopics[i]?.trim() ?? '';
+    const rawId = topicIds?.[i]?.trim() ?? '';
+    const label = rawLabel || rawId;
+    if (!label) continue;
+
+    const dedupeKey = rawId ? `id:${rawId}` : `name:${label}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    descriptors.push({
+      label,
+      ...(rawId ? { topicId: rawId } : {}),
+    });
+  }
+
+  return descriptors;
+}
+
+function buildTeachEntryFromOpportunity(
+  opp: DiscoverableOpportunityCandidate,
+  fallbackLevel: KnowledgeLevel,
+): TeachTopicEntry | null {
+  if (opp.opportunityType === 'AVAILABLE_TO_TEACH') {
+    if (
+      !opp.subjectName.trim() &&
+      !opp.subjectId &&
+      !opp.subjectCode &&
+      (opp.selectedTopics?.length ?? 0) === 0 &&
+      (opp.topicIds?.length ?? 0) === 0
+    ) {
+      return null;
+    }
+    return {
+      ...(opp.subjectId ? { subjectId: opp.subjectId } : {}),
+      ...(opp.subjectCode ? { subjectCode: opp.subjectCode } : {}),
+      subjectName: opp.subjectName,
+      ...(opp.topicIds?.length ? { topicIds: [...opp.topicIds] } : {}),
+      topics: [...(opp.selectedTopics ?? [])],
+      maxTeachLevel: opp.expertiseLevel ?? opp.knowledgeLevel ?? fallbackLevel,
+      goals: uniqueStrings([
+        ...(opp.learningGoal ? [opp.learningGoal] : []),
+        ...(opp.teachingCapabilities ?? []),
+      ]),
+    };
+  }
+
+  if (opp.opportunityType === 'MUTUAL_LEARNING') {
+    const hasReverseSubject = Boolean(
+      opp.reverseSubjectName?.trim() ||
+        opp.reverseSubjectId ||
+        opp.reverseSubjectCode ||
+        (opp.reverseTopics?.length ?? 0) > 0 ||
+        (opp.reverseTopicIds?.length ?? 0) > 0,
+    );
+    if (!hasReverseSubject) return null;
+    return {
+      ...(opp.reverseSubjectId ? { subjectId: opp.reverseSubjectId } : {}),
+      ...(opp.reverseSubjectCode ? { subjectCode: opp.reverseSubjectCode } : {}),
+      subjectName: opp.reverseSubjectName ?? '',
+      ...(opp.reverseTopicIds?.length ? { topicIds: [...opp.reverseTopicIds] } : {}),
+      topics: [...(opp.reverseTopics ?? [])],
+      maxTeachLevel: opp.expertiseLevel ?? fallbackLevel,
+      goals: uniqueStrings(opp.teachingCapabilities ?? []),
+    };
+  }
+
+  return null;
+}
+
+function buildLearnEntryFromOpportunity(
+  opp: DiscoverableOpportunityCandidate,
+): TeachTopicEntry | null {
+  if (opp.opportunityType !== 'LOOKING_TO_LEARN' && opp.opportunityType !== 'MUTUAL_LEARNING') {
+    return null;
+  }
+  if (
+    !opp.subjectName.trim() &&
+    !opp.subjectId &&
+    !opp.subjectCode &&
+    (opp.selectedTopics?.length ?? 0) === 0 &&
+    (opp.topicIds?.length ?? 0) === 0
+  ) {
+    return null;
+  }
+  return {
+    ...(opp.subjectId ? { subjectId: opp.subjectId } : {}),
+    ...(opp.subjectCode ? { subjectCode: opp.subjectCode } : {}),
+    subjectName: opp.subjectName,
+    ...(opp.topicIds?.length ? { topicIds: [...opp.topicIds] } : {}),
+    topics: [...(opp.selectedTopics ?? [])],
+    maxTeachLevel: opp.knowledgeLevel,
+    goals: opp.learningGoal ? [opp.learningGoal] : [],
+  };
+}
+
+/**
+ * Projects a candidate's target teaching/mutual opportunity onto their teaching profile
+ * without mutating the input object. Returns the candidate unchanged when no
+ * teaching-side targetOpportunity is attached.
+ */
+function resolveTeachingCandidateView(
+  candidate: CandidateEligibilityProfile,
+): CandidateEligibilityProfile {
+  const opp = candidate.targetOpportunity;
+  if (!opp || opp.opportunityType === 'LOOKING_TO_LEARN') {
+    return candidate;
+  }
+
+  const oppTeachEntry = buildTeachEntryFromOpportunity(opp, candidate.currentKnowledgeLevel);
+  const mergedTeachTopics = oppTeachEntry
+    ? [oppTeachEntry, ...candidate.teachTopics]
+    : candidate.teachTopics;
+
+  const mergedSkills = uniqueStrings([
+    ...candidate.skills,
+    ...(opp.teachingCapabilities ?? []),
+  ]);
+
+  return {
+    ...candidate,
+    teachTopics: mergedTeachTopics,
+    skills: mergedSkills,
+    currentKnowledgeLevel: opp.expertiseLevel ?? (opp.opportunityType === 'AVAILABLE_TO_TEACH' ? opp.knowledgeLevel : candidate.currentKnowledgeLevel),
+    preferredLearningMethods:
+      opp.preferredLearningMethods?.length > 0
+        ? opp.preferredLearningMethods
+        : candidate.preferredLearningMethods,
+    languages: opp.languages?.length > 0 ? opp.languages : candidate.languages,
+    preferredFormats: opp.learningFormat?.trim()
+      ? [opp.learningFormat]
+      : candidate.preferredFormats,
+    availabilitySlots:
+      opp.availabilitySlots?.length > 0 ? opp.availabilitySlots : candidate.availabilitySlots,
+  };
+}
+
+function resolveLearnerCandidateView(
+  candidate: CandidateEligibilityProfile,
+): CandidateEligibilityProfile {
+  const opp = candidate.targetOpportunity;
+  if (!opp || opp.opportunityType === 'AVAILABLE_TO_TEACH') {
+    return candidate;
+  }
+
+  return {
+    ...candidate,
+    currentKnowledgeLevel: opp.knowledgeLevel ?? candidate.currentKnowledgeLevel,
+    preferredLearningMethods:
+      opp.preferredLearningMethods?.length > 0
+        ? opp.preferredLearningMethods
+        : candidate.preferredLearningMethods,
+    languages: opp.languages?.length > 0 ? opp.languages : candidate.languages,
+    preferredFormats: opp.learningFormat?.trim()
+      ? [opp.learningFormat]
+      : candidate.preferredFormats,
+    availabilitySlots:
+      opp.availabilitySlots?.length > 0 ? opp.availabilitySlots : candidate.availabilitySlots,
+  };
+}
+
 export function scoreSubjectAndTopic(
   request: MatchingRequestInput,
-  candidate: CandidateEligibilityProfile,
+  rawCandidate: CandidateEligibilityProfile,
 ): SubjectTopicEvaluation {
+  const candidate = resolveTeachingCandidateView(rawCandidate);
   const reasons: string[] = [];
   const limitations: string[] = [];
 
@@ -872,7 +1128,9 @@ export function scoreSubjectAndTopic(
     doesSubjectEntryMatch(request, entry),
   );
   const hasTeachSubjectMatch = matchingTeachEntries.length > 0;
-  const declaredExpertiseEntries = matchingTeachEntries.filter((e) => e.topics.length > 0);
+  const declaredExpertiseEntries = matchingTeachEntries.filter(
+    (e) => e.topics.length > 0 || (e.topicIds?.length ?? 0) > 0,
+  );
   const hasDeclaredExpertise = declaredExpertiseEntries.length > 0;
 
   const hasGeneralSubjectMatch = candidate.subjects.some((subj) =>
@@ -881,26 +1139,43 @@ export function scoreSubjectAndTopic(
 
   // Gather candidate topic pools
   const primaryDeclaredTopics: string[] = [];
+  const primaryDeclaredTopicIds = new Set<string>();
   const primaryRelatedTopics: string[] = [];
   for (const entry of matchingTeachEntries) {
     primaryDeclaredTopics.push(...entry.topics);
+    if (entry.topicIds) {
+      for (const id of entry.topicIds) {
+        const normId = normalizeTopicId(id);
+        if (normId) primaryDeclaredTopicIds.add(normId);
+      }
+    }
     if (entry.relatedTopics) primaryRelatedTopics.push(...entry.relatedTopics);
   }
 
   const secondaryTopics: string[] = [];
+  const secondaryTopicIds = new Set<string>();
   for (const entry of candidate.teachTopics) {
     if (!matchingTeachEntries.includes(entry)) {
       secondaryTopics.push(...entry.topics);
+      if (entry.topicIds) {
+        for (const id of entry.topicIds) {
+          const normId = normalizeTopicId(id);
+          if (normId) secondaryTopicIds.add(normId);
+        }
+      }
       if (entry.relatedTopics) secondaryTopics.push(...entry.relatedTopics);
     }
   }
   secondaryTopics.push(...candidate.skills);
 
-  const requestedTopics = uniqueStrings(request.selectedTopics);
+  const requestedDescriptors = buildRequestedTopicDescriptors(
+    request.selectedTopics,
+    request.topicIds,
+  );
   const matchedTopics: string[] = [];
   const relatedTopicsMatched: string[] = [];
 
-  if (requestedTopics.length === 0) {
+  if (requestedDescriptors.length === 0) {
     if (hasDeclaredExpertise) {
       reasons.push(`Declared expertise in ${matchingTeachEntries[0].subjectName}`);
       return {
@@ -954,17 +1229,31 @@ export function scoreSubjectAndTopic(
     };
   }
 
-  // Evaluate each requested topic against candidate pools
+  // Evaluate each requested topic against candidate pools (exact topicIds first, then names/aliases/clusters)
   let creditSum = 0;
-  for (const reqTopic of requestedTopics) {
-    // 1. Exact match in matching teachTopics.topics
+  for (const { label: reqTopic, topicId: reqTopicId } of requestedDescriptors) {
+    // 1. Exact topicId match in matching teachTopics.topicIds
+    if (reqTopicId && primaryDeclaredTopicIds.has(reqTopicId)) {
+      matchedTopics.push(reqTopic);
+      creditSum += 1.0;
+      continue;
+    }
+
+    // 2. Exact match in matching teachTopics.topics
     if (primaryDeclaredTopics.some((t) => areTopicsExactMatch(reqTopic, t))) {
       matchedTopics.push(reqTopic);
       creditSum += 1.0;
       continue;
     }
 
-    // 2. Exact match in matching teachTopics.relatedTopics or secondary pools
+    // 3. Exact topicId match in secondary pools
+    if (reqTopicId && secondaryTopicIds.has(reqTopicId)) {
+      matchedTopics.push(reqTopic);
+      creditSum += 0.75;
+      continue;
+    }
+
+    // 4. Exact match in matching teachTopics.relatedTopics or secondary pools
     const exactInSecondary =
       primaryRelatedTopics.find((t) => areTopicsExactMatch(reqTopic, t)) ??
       secondaryTopics.find((t) => areTopicsExactMatch(reqTopic, t));
@@ -979,7 +1268,7 @@ export function scoreSubjectAndTopic(
       continue;
     }
 
-    // 3. Related match in matching teachTopics (explicit relatedTopics or cluster/stem)
+    // 5. Related match in matching teachTopics (explicit relatedTopics or cluster/stem)
     const relatedInPrimary =
       primaryDeclaredTopics.find((t) => areTopicsRelated(reqTopic, t)) ??
       primaryRelatedTopics.find((t) => areTopicsRelated(reqTopic, t));
@@ -989,7 +1278,7 @@ export function scoreSubjectAndTopic(
       continue;
     }
 
-    // 4. Related match in secondary pools
+    // 6. Related match in secondary pools
     const relatedInSecondary = secondaryTopics.find((t) => areTopicsRelated(reqTopic, t));
     if (relatedInSecondary) {
       relatedTopicsMatched.push(`${relatedInSecondary} (related to ${reqTopic})`);
@@ -997,7 +1286,7 @@ export function scoreSubjectAndTopic(
     }
   }
 
-  const coverageRatio = creditSum / requestedTopics.length;
+  const coverageRatio = creditSum / requestedDescriptors.length;
   const anyTopicSignal = matchedTopics.length > 0 || relatedTopicsMatched.length > 0;
   const anySubjectSignal = hasTeachSubjectMatch || hasGeneralSubjectMatch;
 
@@ -1043,7 +1332,7 @@ export function scoreSubjectAndTopic(
   if (relatedTopicsMatched.length > 0) {
     reasons.push(`Covers ${relatedTopicsMatched.length} related topic(s)`);
   }
-  if (matchedTopics.length < requestedTopics.length) {
+  if (matchedTopics.length < requestedDescriptors.length) {
     limitations.push('Partial topic coverage');
   }
 
@@ -1085,12 +1374,56 @@ export function hasMutuallyAcceptableFormat(
   );
 }
 
-export function checkCandidateEligibility(
-  request: MatchingRequestInput,
+export function checkOpportunityLifecycleEligibility(
+  opportunity: DiscoverableOpportunityCandidate,
+  nowMs: number = Date.now(),
+): EligibilityResult {
+  if (opportunity.status !== 'ACTIVE') {
+    return { eligible: false, reason: 'Target opportunity is not active' };
+  }
+  if (opportunity.discoverable === false) {
+    return { eligible: false, reason: 'Target opportunity is not discoverable' };
+  }
+  if (opportunity.expiresAt != null) {
+    const expMs =
+      opportunity.expiresAt instanceof Date
+        ? opportunity.expiresAt.getTime()
+        : new Date(opportunity.expiresAt).getTime();
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      return { eligible: false, reason: 'Target opportunity has expired' };
+    }
+  }
+  return { eligible: true };
+}
+
+function checkCapacityEligibility(
+  candidate: CandidateEligibilityProfile,
+  opportunity?: DiscoverableOpportunityCandidate,
+): EligibilityResult {
+  if (
+    candidate.maxActiveCollaborations != null &&
+    (candidate.activeCollaborationsCount ?? 0) >= candidate.maxActiveCollaborations
+  ) {
+    return { eligible: false, reason: 'Candidate has reached maximum active collaborations' };
+  }
+  const opp = opportunity ?? candidate.targetOpportunity;
+  if (
+    opp?.maxCollaborations != null &&
+    opp.activeOpportunityCollaborations >= opp.maxCollaborations
+  ) {
+    return { eligible: false, reason: 'Target opportunity has reached maximum collaboration capacity' };
+  }
+  return { eligible: true };
+}
+
+function checkBaseProfileAndOpportunityEligibility(
+  requesterId: string,
   candidate: CandidateEligibilityProfile,
   blockedIds: ReadonlySet<string> | readonly string[] = new Set<string>(),
+  nowMs: number = Date.now(),
+  overrideOpportunity?: DiscoverableOpportunityCandidate,
 ): EligibilityResult {
-  if (candidate.userId === request.requesterId) {
+  if (candidate.userId === requesterId) {
     return { eligible: false, reason: 'Cannot match requester with themselves' };
   }
   if (candidate.status.toUpperCase() !== 'ACTIVE') {
@@ -1114,15 +1447,81 @@ export function checkCandidateEligibility(
     return { eligible: false, reason: 'Candidate has a conflicting active match' };
   }
 
+  const opp = overrideOpportunity ?? candidate.targetOpportunity;
+  if (opp) {
+    const lifecycle = checkOpportunityLifecycleEligibility(opp, nowMs);
+    if (!lifecycle.eligible) return lifecycle;
+  }
+
+  const capacity = checkCapacityEligibility(candidate, opp);
+  if (!capacity.eligible) return capacity;
+
+  return { eligible: true };
+}
+
+function checkMandatoryFormatCompatibility(
+  request: MatchingRequestInput,
+  candidateFormats: readonly string[],
+  candidateMandatoryFormat: boolean = false,
+): EligibilityResult {
   if (
     request.mandatoryFormat &&
     request.learningFormat.trim() &&
-    !hasMutuallyAcceptableFormat(request.learningFormat, candidate.preferredFormats)
+    !hasMutuallyAcceptableFormat(request.learningFormat, candidateFormats)
   ) {
     return { eligible: false, reason: 'Mandatory learning format mismatch' };
   }
+  if (
+    candidateMandatoryFormat &&
+    candidateFormats.length > 0 &&
+    request.learningFormat.trim() &&
+    !hasMutuallyAcceptableFormat(request.learningFormat, candidateFormats)
+  ) {
+    return { eligible: false, reason: 'Mandatory learning format mismatch' };
+  }
+  return { eligible: true };
+}
 
-  const subjectEval = scoreSubjectAndTopic(request, candidate);
+export function checkCandidateEligibility(
+  request: MatchingRequestInput,
+  candidate: CandidateEligibilityProfile,
+  blockedIds: ReadonlySet<string> | readonly string[] = new Set<string>(),
+  nowMs: number = Date.now(),
+): EligibilityResult {
+  const baseCheck = checkBaseProfileAndOpportunityEligibility(
+    request.requesterId,
+    candidate,
+    blockedIds,
+    nowMs,
+  );
+  if (!baseCheck.eligible) return baseCheck;
+
+  const opp = candidate.targetOpportunity;
+  if (request.opportunityType === 'AVAILABLE_TO_TEACH') {
+    const learnerView = resolveLearnerCandidateView(candidate);
+    const formatCheck = checkMandatoryFormatCompatibility(
+      request,
+      learnerView.preferredFormats,
+      opp?.mandatoryFormat ?? false,
+    );
+    if (!formatCheck.eligible) return formatCheck;
+
+    const teachingEval = scoreTeachingOpportunityMatch(request, candidate);
+    if ((teachingEval.criterionScores.subjectTopic ?? 0) === 0) {
+      return { eligible: false, reason: 'No relevant subject or topic compatibility' };
+    }
+    return { eligible: true };
+  }
+
+  const teachingView = resolveTeachingCandidateView(candidate);
+  const formatCheck = checkMandatoryFormatCompatibility(
+    request,
+    teachingView.preferredFormats,
+    opp?.mandatoryFormat ?? false,
+  );
+  if (!formatCheck.eligible) return formatCheck;
+
+  const subjectEval = scoreSubjectAndTopic(request, teachingView);
   if (subjectEval.score === 0) {
     return { eligible: false, reason: 'No relevant subject or topic compatibility' };
   }
@@ -1734,10 +2133,89 @@ export function getCompatibilityBand(score: number): CompatibilityBand {
   return 'Low Compatibility';
 }
 
-export function scoreCandidateMatch(
+function collectTeachTopicsForSummary(
   request: MatchingRequestInput,
   candidate: CandidateEligibilityProfile,
+  subjectEval: SubjectTopicEvaluation,
+): string[] {
+  if (subjectEval.matchedTopics.length > 0) {
+    return uniqueStrings(subjectEval.matchedTopics);
+  }
+  const fromEntries = subjectEval.matchingTeachEntries.flatMap((e) => e.topics);
+  if (fromEntries.length > 0) return uniqueStrings(fromEntries);
+  if (candidate.targetOpportunity) {
+    const opp = candidate.targetOpportunity;
+    if (opp.opportunityType === 'AVAILABLE_TO_TEACH' && opp.selectedTopics.length > 0) {
+      return uniqueStrings(opp.selectedTopics);
+    }
+    if (opp.opportunityType === 'MUTUAL_LEARNING' && (opp.reverseTopics?.length ?? 0) > 0) {
+      return uniqueStrings(opp.reverseTopics ?? []);
+    }
+  }
+  if (request.subjectName.trim() && subjectEval.score > 0) {
+    return [request.subjectName.trim()];
+  }
+  return [];
+}
+
+function collectCandidateLearnSummary(candidate: CandidateEligibilityProfile): string[] {
+  const opp = candidate.targetOpportunity;
+  const topics: string[] = [];
+  if (opp && (opp.opportunityType === 'LOOKING_TO_LEARN' || opp.opportunityType === 'MUTUAL_LEARNING')) {
+    if (opp.selectedTopics.length > 0) {
+      topics.push(...opp.selectedTopics);
+    } else if (opp.subjectName.trim()) {
+      topics.push(opp.subjectName.trim());
+    }
+  }
+  if (candidate.learnTopicsStructured) {
+    for (const entry of candidate.learnTopicsStructured) {
+      if (entry.topics.length > 0) topics.push(...entry.topics);
+      else if (entry.subjectName.trim()) topics.push(entry.subjectName.trim());
+    }
+  }
+  if (candidate.learnTopics) {
+    topics.push(...candidate.learnTopics);
+  }
+  return uniqueStrings(topics);
+}
+
+function buildTeacherAsCandidateProfile(request: MatchingRequestInput): CandidateEligibilityProfile {
+  const teacherEntry: TeachTopicEntry = {
+    ...(request.subjectId ? { subjectId: request.subjectId } : {}),
+    ...(request.subjectCode ? { subjectCode: request.subjectCode } : {}),
+    subjectName: request.subjectName,
+    ...(request.topicIds?.length ? { topicIds: [...request.topicIds] } : {}),
+    topics: [...request.selectedTopics],
+    maxTeachLevel: request.knowledgeLevel,
+    goals: request.learningGoal.trim() ? [request.learningGoal.trim()] : [],
+  };
+  return {
+    userId: request.requesterId,
+    displayName: 'Teacher',
+    memberId: '',
+    role: 'STUDENT',
+    status: 'ACTIVE',
+    discoverable: true,
+    learningIntro: '',
+    teachTopics: [teacherEntry],
+    subjects: request.subjectName.trim() ? [request.subjectName.trim()] : [],
+    skills: [],
+    currentKnowledgeLevel: request.knowledgeLevel,
+    preferredLearningMethods: request.preferredMethods,
+    languages: request.preferredLanguage.trim() ? [request.preferredLanguage.trim()] : [],
+    preferredFormats: request.learningFormat.trim() ? [request.learningFormat.trim()] : [],
+    reliabilityScore: null,
+    completedCollaborations: 0,
+    availabilitySlots: request.requesterAvailability,
+  };
+}
+
+function scoreDirectLearnerSeekingTeacher(
+  request: MatchingRequestInput,
+  rawCandidate: CandidateEligibilityProfile,
 ): MatchRecommendationOutput {
+  const candidate = resolveTeachingCandidateView(rawCandidate);
   const subjectEval = scoreSubjectAndTopic(request, candidate);
   const availabilityEval = scoreAvailabilityOverlap(request, candidate);
   const goalEval = scoreLearningGoal(request, candidate, subjectEval.matchingTeachEntries);
@@ -1783,6 +2261,10 @@ export function scoreCandidateMatch(
     ...reliabilityEval.limitations,
   ]);
 
+  const opp = rawCandidate.targetOpportunity;
+  const candidateCanTeach = opp ? collectTeachTopicsForSummary(request, rawCandidate, subjectEval) : undefined;
+  const candidateWantsToLearn = opp ? collectCandidateLearnSummary(rawCandidate) : undefined;
+
   return {
     candidateId: candidate.userId,
     displayName: candidate.displayName,
@@ -1798,13 +2280,611 @@ export function scoreCandidateMatch(
     overlappingMinutes: availabilityEval.overlappingMinutes,
     overlapSummary: availabilityEval.overlapSummary,
     algorithmVersion: ALGORITHM_VERSION,
+    ...(opp ? { targetOpportunityId: opp.opportunityId, recommendationType: 'DIRECT' as const } : {}),
+    ...(candidateCanTeach && candidateCanTeach.length > 0 ? { candidateCanTeach } : {}),
+    ...(candidateWantsToLearn && candidateWantsToLearn.length > 0 ? { candidateWantsToLearn } : {}),
   };
+}
+
+function buildLearnerTargetsAsRequests(
+  teacherRequest: MatchingRequestInput,
+  candidate: CandidateEligibilityProfile,
+): Array<{ request: MatchingRequestInput; learnerLevel: KnowledgeLevel; hasExplicitGoal: boolean }> {
+  const opp = candidate.targetOpportunity;
+  const learnerView = resolveLearnerCandidateView(candidate);
+  const targets: Array<{ request: MatchingRequestInput; learnerLevel: KnowledgeLevel; hasExplicitGoal: boolean }> = [];
+
+  const oppLearnEntry = opp ? buildLearnEntryFromOpportunity(opp) : null;
+  const allEntries: Array<{ entry: TeachTopicEntry; fromOpp: boolean }> = [];
+  if (oppLearnEntry) {
+    allEntries.push({ entry: oppLearnEntry, fromOpp: true });
+  }
+  if (candidate.learnTopicsStructured) {
+    for (const entry of candidate.learnTopicsStructured) {
+      allEntries.push({ entry, fromOpp: false });
+    }
+  }
+
+  for (let idx = 0; idx < allEntries.length; idx += 1) {
+    const { entry, fromOpp } = allEntries[idx];
+    const learnerGoal = fromOpp
+      ? (opp?.learningGoal ?? '')
+      : (entry.goals?.[0] ?? '');
+    const learnerLevel = fromOpp
+      ? (opp?.knowledgeLevel ?? candidate.currentKnowledgeLevel)
+      : (entry.maxTeachLevel ?? candidate.currentKnowledgeLevel);
+
+    targets.push({
+      request: {
+        id: fromOpp && opp ? opp.opportunityId : `${candidate.userId}-learn-${idx}`,
+        requesterId: candidate.userId,
+        subjectId: entry.subjectId ?? null,
+        subjectName: entry.subjectName,
+        subjectCode: entry.subjectCode ?? null,
+        topicIds: entry.topicIds ?? [],
+        selectedTopics: entry.topics ?? [],
+        learningGoal: learnerGoal,
+        knowledgeLevel: learnerLevel,
+        preferredMethods: learnerView.preferredLearningMethods,
+        preferredLanguage: learnerView.languages[0] ?? '',
+        learningFormat: learnerView.preferredFormats[0] ?? '',
+        mandatoryFormat: fromOpp ? Boolean(opp?.mandatoryFormat) : false,
+        sessionDurationMinutes:
+          fromOpp && opp?.sessionDurationMinutes
+            ? opp.sessionDurationMinutes
+            : teacherRequest.sessionDurationMinutes,
+        requesterAvailability: learnerView.availabilitySlots,
+      },
+      learnerLevel,
+      hasExplicitGoal: Boolean(learnerGoal.trim() || (entry.goals && entry.goals.length > 0)),
+    });
+  }
+
+  // Fallback for unstructured learnTopics: string[] on profile
+  if (targets.length === 0 && candidate.learnTopics && candidate.learnTopics.length > 0) {
+    const cleanTopics = uniqueStrings(candidate.learnTopics);
+    if (cleanTopics.length > 0) {
+      const subjectMatchedStrings = cleanTopics.filter((t) =>
+        doesStringMatchRequestSubject(teacherRequest, t),
+      );
+      const topicOnlyStrings = cleanTopics.filter(
+        (t) => !doesStringMatchRequestSubject(teacherRequest, t),
+      );
+      targets.push({
+        request: {
+          id: `${candidate.userId}-learn-profile`,
+          requesterId: candidate.userId,
+          subjectId: subjectMatchedStrings.length > 0 ? teacherRequest.subjectId ?? null : null,
+          subjectName: subjectMatchedStrings[0] ?? '',
+          subjectCode: null,
+          topicIds: [],
+          selectedTopics: topicOnlyStrings,
+          learningGoal: '',
+          knowledgeLevel: candidate.currentKnowledgeLevel,
+          preferredMethods: learnerView.preferredLearningMethods,
+          preferredLanguage: learnerView.languages[0] ?? '',
+          learningFormat: learnerView.preferredFormats[0] ?? '',
+          mandatoryFormat: false,
+          sessionDurationMinutes: teacherRequest.sessionDurationMinutes,
+          requesterAvailability: learnerView.availabilitySlots,
+        },
+        learnerLevel: candidate.currentKnowledgeLevel,
+        hasExplicitGoal: false,
+      });
+    }
+  }
+
+  return targets;
+}
+
+/**
+ * Symmetrical 8-factor scoring for an AVAILABLE_TO_TEACH opportunity evaluating
+ * a learner candidate (via their LOOKING_TO_LEARN/MUTUAL_LEARNING opportunity or learnTopics).
+ */
+export function scoreTeachingOpportunityMatch(
+  request: MatchingRequestInput,
+  candidate: CandidateEligibilityProfile,
+): MatchRecommendationOutput {
+  const teacherAsCandidate = buildTeacherAsCandidateProfile(request);
+  const learnerView = resolveLearnerCandidateView(candidate);
+  const learnerTargets = buildLearnerTargetsAsRequests(request, candidate);
+
+  let bestTarget:
+    | {
+        targetReq: MatchingRequestInput;
+        learnerLevel: KnowledgeLevel;
+        hasExplicitGoal: boolean;
+        subjectEval: SubjectTopicEvaluation;
+      }
+    | null = null;
+
+  for (const target of learnerTargets) {
+    const subjectEval = scoreSubjectAndTopic(target.request, teacherAsCandidate);
+    if (
+      !bestTarget ||
+      subjectEval.score > bestTarget.subjectEval.score ||
+      (subjectEval.score === bestTarget.subjectEval.score &&
+        subjectEval.matchedTopics.length > bestTarget.subjectEval.matchedTopics.length)
+    ) {
+      bestTarget = {
+        targetReq: target.request,
+        learnerLevel: target.learnerLevel,
+        hasExplicitGoal: target.hasExplicitGoal,
+        subjectEval,
+      };
+    }
+  }
+
+  const subjectReasons: string[] = [];
+  const subjectLimitations: string[] = [];
+  let subjectScore = 0;
+  let matchedTopics: string[] = [];
+  let relatedTopicsMatched: string[] = [];
+
+  if (bestTarget && bestTarget.subjectEval.score > 0) {
+    subjectScore = bestTarget.subjectEval.score;
+    matchedTopics = bestTarget.subjectEval.matchedTopics;
+    relatedTopicsMatched = bestTarget.subjectEval.relatedTopicsMatched;
+
+    const targetSubjectLabel =
+      bestTarget.targetReq.subjectName.trim() || request.subjectName;
+    if (targetSubjectLabel) {
+      subjectReasons.push(`Looking to learn ${targetSubjectLabel}`);
+    }
+    if (matchedTopics.length > 0) {
+      subjectReasons.push(
+        matchedTopics.length === 1
+          ? `Seeks help on topic (${matchedTopics[0]})`
+          : `Seeks help on ${matchedTopics.length} offered topics`,
+      );
+    }
+    if (relatedTopicsMatched.length > 0) {
+      subjectReasons.push(`Needs ${relatedTopicsMatched.length} related topic(s)`);
+    }
+    const filteredLimitations = bestTarget.targetReq.subjectName.trim()
+      ? bestTarget.subjectEval.limitations
+      : bestTarget.subjectEval.limitations.filter(
+          (l) => !l.startsWith('Subject  not explicitly listed'),
+        );
+    subjectLimitations.push(...filteredLimitations);
+  }
+
+  const availabilityEval = scoreAvailabilityOverlap(request, learnerView);
+
+  // Learning Goal: evaluate teacher's goal against learner's goal (null if either is omitted)
+  let goalEval: { score: number | null; reasons: string[]; limitations: string[] };
+  if (!request.learningGoal.trim()) {
+    goalEval = { score: null, reasons: [], limitations: [] };
+  } else if (!bestTarget || !bestTarget.hasExplicitGoal) {
+    goalEval = {
+      score: null,
+      reasons: [],
+      limitations: ['Incomplete peer profile (missing learning goals)'],
+    };
+  } else {
+    goalEval = scoreLearningGoal(
+      bestTarget.targetReq,
+      teacherAsCandidate,
+      teacherAsCandidate.teachTopics,
+    );
+  }
+
+  // Knowledge Level: learner is always on the learner side, teacher is always on the teacher side
+  const learnerLevel = bestTarget?.learnerLevel ?? learnerView.currentKnowledgeLevel;
+  const levelEvalRaw = scoreKnowledgeLevel(
+    {
+      ...(bestTarget?.targetReq ?? request),
+      knowledgeLevel: learnerLevel,
+    },
+    teacherAsCandidate,
+    teacherAsCandidate.teachTopics,
+  );
+  const levelReasons: string[] = [];
+  const levelLimitations: string[] = [];
+  if (KNOWLEDGE_RANK[request.knowledgeLevel] < KNOWLEDGE_RANK[learnerLevel]) {
+    levelLimitations.push(
+      `Learner level (${learnerLevel}) exceeds offered teaching level (${request.knowledgeLevel})`,
+    );
+  } else if (levelEvalRaw.reasons.length > 0) {
+    levelReasons.push(
+      `Learner knowledge level (${learnerLevel}) fits your teaching level`,
+    );
+  } else {
+    levelLimitations.push(...levelEvalRaw.limitations);
+  }
+
+  const prefsEval = scoreLearningPreferences(request, learnerView);
+  const langEval = scoreLanguage(request, learnerView);
+  const formatEval = scoreFormat(request, learnerView);
+  const reliabilityEval = scoreReliability(candidate);
+
+  const criterionScores: CriterionBreakdown = {
+    subjectTopic: subjectScore,
+    availability: availabilityEval.score,
+    learningGoal: goalEval.score,
+    knowledgeLevel: levelEvalRaw.score,
+    preferences: prefsEval.score,
+    language: langEval.score,
+    format: formatEval.score,
+    reliability: reliabilityEval.score,
+  };
+
+  const score = computeNormalizedScore(criterionScores);
+  const band = getCompatibilityBand(score);
+
+  const reasons = uniqueStrings([
+    ...subjectReasons,
+    ...availabilityEval.reasons,
+    ...goalEval.reasons,
+    ...levelReasons,
+    ...prefsEval.reasons,
+    ...langEval.reasons,
+    ...formatEval.reasons,
+    ...reliabilityEval.reasons,
+  ]);
+
+  const limitations = uniqueStrings([
+    ...subjectLimitations,
+    ...availabilityEval.limitations,
+    ...goalEval.limitations,
+    ...levelLimitations,
+    ...prefsEval.limitations,
+    ...langEval.limitations,
+    ...formatEval.limitations,
+    ...reliabilityEval.limitations,
+  ]);
+
+  const opp = candidate.targetOpportunity;
+  const candidateWantsToLearn = collectCandidateLearnSummary(candidate);
+  const candidateCanTeach = uniqueStrings(
+    candidate.teachTopics.flatMap((e) => (e.topics.length > 0 ? e.topics : [e.subjectName])),
+  );
+
+  return {
+    candidateId: candidate.userId,
+    displayName: candidate.displayName,
+    ...(candidate.branch ? { branch: candidate.branch } : {}),
+    ...(candidate.semester != null ? { semester: candidate.semester } : {}),
+    score,
+    band,
+    criterionScores,
+    reasons,
+    limitations,
+    matchedTopics,
+    relatedTopicsMatched,
+    overlappingMinutes: availabilityEval.overlappingMinutes,
+    overlapSummary: availabilityEval.overlapSummary,
+    algorithmVersion: ALGORITHM_VERSION,
+    ...(opp ? { targetOpportunityId: opp.opportunityId } : {}),
+    recommendationType: 'DIRECT',
+    ...(candidateCanTeach.length > 0 ? { candidateCanTeach } : {}),
+    ...(candidateWantsToLearn.length > 0 ? { candidateWantsToLearn } : {}),
+  };
+}
+
+function buildRequesterTeachEntries(
+  request: MatchingRequestInput,
+  options: ReciprocalMatchOptions,
+): TeachTopicEntry[] {
+  const entries: TeachTopicEntry[] = [];
+  const hasReverse = Boolean(
+    request.reverseSubjectName?.trim() ||
+      request.reverseSubjectId ||
+      request.reverseSubjectCode ||
+      (request.reverseTopics?.length ?? 0) > 0 ||
+      (request.reverseTopicIds?.length ?? 0) > 0,
+  );
+  if (hasReverse) {
+    entries.push({
+      ...(request.reverseSubjectId ? { subjectId: request.reverseSubjectId } : {}),
+      ...(request.reverseSubjectCode ? { subjectCode: request.reverseSubjectCode } : {}),
+      subjectName: request.reverseSubjectName ?? '',
+      ...(request.reverseTopicIds?.length ? { topicIds: [...request.reverseTopicIds] } : {}),
+      topics: [...(request.reverseTopics ?? [])],
+      maxTeachLevel:
+        options.requesterTeachLevel ??
+        options.requesterProfile?.currentKnowledgeLevel ??
+        request.knowledgeLevel,
+    });
+  }
+  if (options.requesterTeachTopics?.length) {
+    entries.push(...options.requesterTeachTopics);
+  }
+  if (options.requesterProfile?.teachTopics?.length) {
+    entries.push(...options.requesterProfile.teachTopics);
+  }
+  return entries;
+}
+
+/**
+ * Scores a reciprocal mutual-learning match between Student A (`request` + A's teach offer)
+ * and Student B (`candidate` + B's teach & learn opportunities/profile) across BOTH directions
+ * using the exact same 8-factor engine.
+ *
+ * Returns `null` if either direction fails eligibility or lacks subject/topic compatibility.
+ */
+export function scoreReciprocalMatch(
+  request: MatchingRequestInput,
+  candidate: CandidateEligibilityProfile,
+  options: ReciprocalMatchOptions = {},
+): MatchRecommendationOutput | null {
+  const nowMs = options.nowMs ?? Date.now();
+  const blockedIds = options.blockedIds ?? new Set<string>();
+
+  const teachOpp =
+    options.candidateTeachOpportunity ??
+    (candidate.targetOpportunity &&
+    (candidate.targetOpportunity.opportunityType === 'AVAILABLE_TO_TEACH' ||
+      candidate.targetOpportunity.opportunityType === 'MUTUAL_LEARNING')
+      ? candidate.targetOpportunity
+      : undefined);
+
+  const learnOpp =
+    options.candidateLearnOpportunity ??
+    (candidate.targetOpportunity &&
+    (candidate.targetOpportunity.opportunityType === 'LOOKING_TO_LEARN' ||
+      candidate.targetOpportunity.opportunityType === 'MUTUAL_LEARNING')
+      ? candidate.targetOpportunity
+      : undefined);
+
+  // 1. Validate base eligibility & opportunity lifecycle/capacity on both attached opportunities
+  const baseCheck = checkBaseProfileAndOpportunityEligibility(
+    request.requesterId,
+    candidate,
+    blockedIds,
+    nowMs,
+    teachOpp ?? learnOpp,
+  );
+  if (!baseCheck.eligible) return null;
+
+  if (learnOpp && learnOpp !== teachOpp) {
+    const learnLifecycle = checkOpportunityLifecycleEligibility(learnOpp, nowMs);
+    if (!learnLifecycle.eligible) return null;
+    const learnCapacity = checkCapacityEligibility(candidate, learnOpp);
+    if (!learnCapacity.eligible) return null;
+  }
+
+  // 2. Forward Direction: Student B teaches L_A (what A wants to learn)
+  const forwardCandidate: CandidateEligibilityProfile = teachOpp
+    ? { ...candidate, targetOpportunity: teachOpp }
+    : { ...candidate, targetOpportunity: undefined };
+
+  const forwardTeachingView = resolveTeachingCandidateView(forwardCandidate);
+  const forwardFormatCheck = checkMandatoryFormatCompatibility(
+    request,
+    forwardTeachingView.preferredFormats,
+    teachOpp?.mandatoryFormat ?? false,
+  );
+  if (!forwardFormatCheck.eligible) return null;
+
+  const forwardEval = scoreDirectLearnerSeekingTeacher(request, forwardCandidate);
+  if (
+    (forwardEval.criterionScores.subjectTopic ?? 0) <= 0 ||
+    forwardEval.score <= 0
+  ) {
+    return null;
+  }
+
+  // 3. Reverse Direction: Student A teaches L_B (what B wants to learn)
+  const requesterTeachEntries = buildRequesterTeachEntries(request, options);
+  const requesterSubjects = uniqueStrings([
+    ...(request.reverseSubjectName?.trim() ? [request.reverseSubjectName.trim()] : []),
+    ...requesterTeachEntries.map((e) => e.subjectName),
+    ...(options.requesterProfile?.subjects ?? []),
+  ]);
+  if (requesterTeachEntries.length === 0 && requesterSubjects.length === 0) {
+    return null;
+  }
+
+  const requesterProfile = options.requesterProfile;
+  const requesterTeachLevel =
+    options.requesterTeachLevel ??
+    requesterProfile?.currentKnowledgeLevel ??
+    request.knowledgeLevel;
+
+  const requesterAsTeacher: CandidateEligibilityProfile = {
+    userId: request.requesterId,
+    displayName: requesterProfile?.displayName ?? 'You',
+    memberId: requesterProfile?.memberId ?? '',
+    role: requesterProfile?.role ?? 'STUDENT',
+    status: requesterProfile?.status ?? 'ACTIVE',
+    discoverable: true,
+    learningIntro: requesterProfile?.learningIntro ?? '',
+    teachTopics: requesterTeachEntries,
+    subjects: requesterSubjects,
+    skills: requesterProfile?.skills ?? [],
+    currentKnowledgeLevel: requesterTeachLevel,
+    preferredLearningMethods:
+      requesterProfile?.preferredLearningMethods?.length
+        ? requesterProfile.preferredLearningMethods
+        : request.preferredMethods,
+    languages:
+      requesterProfile?.languages?.length
+        ? requesterProfile.languages
+        : request.preferredLanguage.trim()
+          ? [request.preferredLanguage.trim()]
+          : [],
+    preferredFormats:
+      requesterProfile?.preferredFormats?.length
+        ? requesterProfile.preferredFormats
+        : request.learningFormat.trim()
+          ? [request.learningFormat.trim()]
+          : [],
+    reliabilityScore: requesterProfile?.reliabilityScore ?? null,
+    completedCollaborations: requesterProfile?.completedCollaborations ?? 0,
+    availabilitySlots:
+      requesterProfile?.availabilitySlots?.length
+        ? requesterProfile.availabilitySlots
+        : request.requesterAvailability,
+  };
+
+  const candidateForReverse: CandidateEligibilityProfile = learnOpp
+    ? { ...candidate, targetOpportunity: learnOpp }
+    : { ...candidate, targetOpportunity: undefined };
+
+  const learnerTargets = buildLearnerTargetsAsRequests(request, candidateForReverse);
+  let bestReverse:
+    | {
+        evalResult: MatchRecommendationOutput;
+        targetReq: MatchingRequestInput;
+      }
+    | null = null;
+
+  for (const target of learnerTargets) {
+    // Check mandatory format compatibility in reverse direction
+    const reverseFormatCheck = checkMandatoryFormatCompatibility(
+      target.request,
+      requesterAsTeacher.preferredFormats,
+      request.mandatoryFormat,
+    );
+    if (!reverseFormatCheck.eligible) continue;
+
+    const revEval = scoreDirectLearnerSeekingTeacher(target.request, requesterAsTeacher);
+    if ((revEval.criterionScores.subjectTopic ?? 0) <= 0 || revEval.score <= 0) {
+      continue;
+    }
+
+    if (
+      !bestReverse ||
+      revEval.score > bestReverse.evalResult.score ||
+      (revEval.score === bestReverse.evalResult.score &&
+        (revEval.criterionScores.subjectTopic ?? 0) >
+          (bestReverse.evalResult.criterionScores.subjectTopic ?? 0))
+    ) {
+      bestReverse = { evalResult: revEval, targetReq: target.request };
+    }
+  }
+
+  if (!bestReverse) return null;
+
+  const reverseEval = bestReverse.evalResult;
+  const forwardScore = forwardEval.score;
+  const reverseScore = reverseEval.score;
+  const combinedScore = clamp(Math.round((forwardScore + reverseScore) / 2), 0, 100);
+  const band = getCompatibilityBand(combinedScore);
+
+  const averageNullable = (a: number | null, b: number | null): number | null => {
+    if (a != null && b != null) return Math.round((a + b) / 2);
+    return a ?? b ?? null;
+  };
+
+  const criterionScores: CriterionBreakdown = {
+    subjectTopic: averageNullable(
+      forwardEval.criterionScores.subjectTopic,
+      reverseEval.criterionScores.subjectTopic,
+    ),
+    availability: forwardEval.criterionScores.availability,
+    learningGoal: averageNullable(
+      forwardEval.criterionScores.learningGoal,
+      reverseEval.criterionScores.learningGoal,
+    ),
+    knowledgeLevel: averageNullable(
+      forwardEval.criterionScores.knowledgeLevel,
+      reverseEval.criterionScores.knowledgeLevel,
+    ),
+    preferences: averageNullable(
+      forwardEval.criterionScores.preferences,
+      reverseEval.criterionScores.preferences,
+    ),
+    language: averageNullable(
+      forwardEval.criterionScores.language,
+      reverseEval.criterionScores.language,
+    ),
+    format: averageNullable(
+      forwardEval.criterionScores.format,
+      reverseEval.criterionScores.format,
+    ),
+    reliability: forwardEval.criterionScores.reliability,
+  };
+
+  const theyTeachYou =
+    forwardEval.matchedTopics.length > 0
+      ? uniqueStrings(forwardEval.matchedTopics)
+      : forwardEval.relatedTopicsMatched.length > 0
+        ? uniqueStrings(forwardEval.relatedTopicsMatched)
+        : request.subjectName.trim()
+          ? [request.subjectName.trim()]
+          : [];
+
+  const youTeachThem =
+    reverseEval.matchedTopics.length > 0
+      ? uniqueStrings(reverseEval.matchedTopics)
+      : reverseEval.relatedTopicsMatched.length > 0
+        ? uniqueStrings(reverseEval.relatedTopicsMatched)
+        : bestReverse.targetReq.subjectName.trim()
+          ? [bestReverse.targetReq.subjectName.trim()]
+          : [];
+
+  const reciprocalReasons: string[] = [];
+  if (theyTeachYou.length > 0 && youTeachThem.length > 0) {
+    reciprocalReasons.push(
+      `Mutual learning fit: ${candidate.displayName} can teach ${theyTeachYou.join(', ')}, and you can teach ${youTeachThem.join(', ')}`,
+    );
+  }
+
+  const reasons = uniqueStrings([
+    ...reciprocalReasons,
+    ...forwardEval.reasons,
+    ...reverseEval.reasons,
+  ]);
+  const limitations = uniqueStrings([
+    ...forwardEval.limitations,
+    ...reverseEval.limitations,
+  ]);
+
+  const targetOppId = (teachOpp ?? learnOpp ?? candidate.targetOpportunity)?.opportunityId;
+  const candidateCanTeach = theyTeachYou;
+  const candidateWantsToLearn = collectCandidateLearnSummary(candidateForReverse);
+
+  return {
+    candidateId: candidate.userId,
+    displayName: candidate.displayName,
+    ...(candidate.branch ? { branch: candidate.branch } : {}),
+    ...(candidate.semester != null ? { semester: candidate.semester } : {}),
+    score: combinedScore,
+    band,
+    criterionScores,
+    reasons,
+    limitations,
+    matchedTopics: forwardEval.matchedTopics,
+    relatedTopicsMatched: forwardEval.relatedTopicsMatched,
+    overlappingMinutes: forwardEval.overlappingMinutes,
+    overlapSummary: forwardEval.overlapSummary,
+    algorithmVersion: ALGORITHM_VERSION,
+    ...(targetOppId ? { targetOpportunityId: targetOppId } : {}),
+    recommendationType: 'RECIPROCAL',
+    forwardScore,
+    reverseScore,
+    reciprocalSummary: {
+      theyTeachYou,
+      youTeachThem,
+    },
+    ...(candidateCanTeach.length > 0 ? { candidateCanTeach } : {}),
+    ...(candidateWantsToLearn.length > 0 ? { candidateWantsToLearn } : {}),
+  };
+}
+
+export function scoreCandidateMatch(
+  request: MatchingRequestInput,
+  candidate: CandidateEligibilityProfile,
+): MatchRecommendationOutput {
+  if (request.opportunityType === 'AVAILABLE_TO_TEACH') {
+    return scoreTeachingOpportunityMatch(request, candidate);
+  }
+  if (request.opportunityType === 'MUTUAL_LEARNING') {
+    return (
+      scoreReciprocalMatch(request, candidate) ??
+      scoreDirectLearnerSeekingTeacher(request, candidate)
+    );
+  }
+  return scoreDirectLearnerSeekingTeacher(request, candidate);
 }
 
 export function rankPeerCandidates(
   request: MatchingRequestInput,
   candidates: readonly CandidateEligibilityProfile[],
   blockedIds: ReadonlySet<string> | readonly string[] = new Set<string>(),
+  options: RankPeerCandidatesOptions = {},
 ): {
   recommendations: MatchRecommendationOutput[];
   excluded: Array<{ candidateId: string; reason: string }>;
@@ -1812,10 +2892,34 @@ export function rankPeerCandidates(
   const recommendations: MatchRecommendationOutput[] = [];
   const excluded: Array<{ candidateId: string; reason: string }> = [];
   const completedByUserId = new Map<string, number>();
+  const nowMs = options.nowMs ?? Date.now();
 
   for (const candidate of candidates) {
     completedByUserId.set(candidate.userId, candidate.completedCollaborations);
-    const eligibility = checkCandidateEligibility(request, candidate, blockedIds);
+
+    if (request.opportunityType === 'MUTUAL_LEARNING') {
+      const baseElig = checkCandidateEligibility(request, candidate, blockedIds, nowMs);
+      if (!baseElig.eligible) {
+        excluded.push({ candidateId: candidate.userId, reason: baseElig.reason });
+        continue;
+      }
+      const reciprocal = scoreReciprocalMatch(request, candidate, {
+        ...options,
+        blockedIds,
+        nowMs,
+      });
+      if (!reciprocal) {
+        excluded.push({
+          candidateId: candidate.userId,
+          reason: 'No reciprocal subject or topic compatibility',
+        });
+        continue;
+      }
+      recommendations.push(reciprocal);
+      continue;
+    }
+
+    const eligibility = checkCandidateEligibility(request, candidate, blockedIds, nowMs);
     if (!eligibility.eligible) {
       excluded.push({ candidateId: candidate.userId, reason: eligibility.reason });
       continue;
@@ -1834,7 +2938,9 @@ export function rankPeerCandidates(
     const compA = completedByUserId.get(a.candidateId) ?? 0;
     const compB = completedByUserId.get(b.candidateId) ?? 0;
     if (compB !== compA) return compB - compA;
-    return a.candidateId.localeCompare(b.candidateId);
+    const idCmp = a.candidateId.localeCompare(b.candidateId);
+    if (idCmp !== 0) return idCmp;
+    return (a.targetOpportunityId ?? '').localeCompare(b.targetOpportunityId ?? '');
   });
 
   return { recommendations, excluded };
