@@ -5,6 +5,7 @@ export const fileCategorySchema = z.enum([
   'study-resources',
   'notes-pool',
   'group-attachments',
+  'collaborations',
 ]);
 
 export const fileCategoryFilterSchema = z.enum([
@@ -12,10 +13,12 @@ export const fileCategoryFilterSchema = z.enum([
   'study-resources',
   'notes-pool',
   'group-attachments',
+  'collaborations',
   'PYQ',
   'STUDY_RESOURCE',
   'NOTES_POOL',
   'GROUP_FILE',
+  'COLLAB_FILE',
 ]);
 
 export const approvalStatusSchema = z.enum(['PENDING', 'APPROVED', 'REJECTED']);
@@ -56,6 +59,7 @@ export const requestUploadUrlSchema = z
     subjectCode: z.string().trim().max(40).optional(),
     examType: examTypeSchema.optional(),
     groupId: z.string().trim().optional(),
+    collaborationId: z.string().trim().optional(),
   })
   .superRefine((data, ctx) => {
     if (data.category === 'group-attachments' && !data.groupId?.trim()) {
@@ -63,6 +67,13 @@ export const requestUploadUrlSchema = z
         code: z.ZodIssueCode.custom,
         path: ['groupId'],
         message: 'groupId is required when category is group-attachments.',
+      });
+    }
+    if (data.category === 'collaborations' && !data.collaborationId?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['collaborationId'],
+        message: 'collaborationId is required when category is collaborations.',
       });
     }
   });
@@ -89,6 +100,7 @@ export const confirmUploadSchema = z
     resourceType: resourceTypeSchema.optional(),
     tags: z.array(z.string().trim().max(60)).max(20).optional(),
     groupId: z.string().trim().optional(),
+    collaborationId: z.string().trim().optional(),
   })
   .refine(
     (data) => Boolean(data.intentId || data.documentId || data.objectKey),
@@ -101,6 +113,7 @@ export const confirmUploadSchema = z
 export const listFilesQuerySchema = z.object({
   category: fileCategoryFilterSchema.optional(),
   groupId: z.string().trim().min(1).optional(),
+  collaborationId: z.string().trim().min(1).optional(),
   uploadedBy: z.string().trim().min(1).optional(),
   branch: z.string().trim().min(1).optional(),
   semester: z.coerce.number().int().min(1).max(12).optional(),

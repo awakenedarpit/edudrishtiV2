@@ -20,8 +20,32 @@
     "ParameterValue": "REPLACE_WITH_POOLED_POSTGRES_URI"
   },
   {
+    "ParameterKey": "DatabaseSecretArn",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "DatabaseSsl",
+    "ParameterValue": "verify-full"
+  },
+  {
+    "ParameterKey": "DatabasePoolMode",
+    "ParameterValue": "pooled"
+  },
+  {
+    "ParameterKey": "DatabaseConnectionTimeout",
+    "ParameterValue": "20000"
+  },
+  {
+    "ParameterKey": "DatabaseStatementTimeout",
+    "ParameterValue": "15000"
+  },
+  {
+    "ParameterKey": "KmsKeyArn",
+    "ParameterValue": ""
+  },
+  {
     "ParameterKey": "DocumentsBucketName",
-    "ParameterValue": "edudrishti-dev-documents"
+    "ParameterValue": "edudrishti-dev-documents-267191325747-us-east-1-an"
   },
   {
     "ParameterKey": "AllowedOrigins",

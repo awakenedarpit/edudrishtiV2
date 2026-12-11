@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  EduDrishti Phase 2 Modular Backend SAM Template Reference
-  (API Gateway HTTP API + Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions + CloudWatch + IAM).
+  EduDrishti Phase 3 Modular Backend SAM Template Reference
+  (API Gateway HTTP API + Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions +
+  External Neon PostgreSQL via Secrets Manager / KMS + 5-Prefix Private S3 Vault + CloudWatch + IAM).
   Matches the backend section of infrastructure/aws/template.yaml.
 
 Parameters:
@@ -28,12 +29,49 @@ Parameters:
 
   DatabaseUrl:
     Type: String
+    Default: ''
     NoEcho: true
-    MinLength: 1
 
+  DatabaseSecretArn:
+    Type: String
+    Default: ''
+
+  DatabaseSsl:
+    Type: String
+    Default: verify-full
+    AllowedValues:
+      - verify-full
+      - require
+      - verify-ca
+      - disable
+
+  DatabasePoolMode:
+    Type: String
+    Default: pooled
+    AllowedValues:
+      - pooled
+      - direct
+
+  DatabaseConnectionTimeout:
+    Type: Number
+    Default: 20000
+    MinValue: 1000
+    MaxValue: 120000
+
+  DatabaseStatementTimeout:
+    Type: Number
+    Default: 15000
+    MinValue: 1000
+    MaxValue: 120000
+
+  KmsKeyArn:
+    Type: String
+    Default: ''
+
+  # Existing private S3 documents vault bucket (never created or deleted by SAM; SSE-S3 AES256 or optional SSE-KMS).
   DocumentsBucketName:
     Type: String
-    Default: edudrishti-dev-documents
+    Default: edudrishti-dev-documents-267191325747-us-east-1-an
 
   AllowedOrigins:
     Type: CommaDelimitedList
@@ -67,6 +105,10 @@ Mappings:
       ThrottlingRateLimit: 100
       DbPoolMax: '2'
 
+Conditions:
+  HasDatabaseSecretArn: !Not [!Equals [!Ref DatabaseSecretArn, '']]
+  HasKmsKeyArn: !Not [!Equals [!Ref KmsKeyArn, '']]
+
 Globals:
   Function:
     Runtime: nodejs22.x
@@ -78,7 +120,15 @@ Globals:
       Variables:
         APP_ENV: !Ref AppEnv
         NODE_ENV: !FindInMap [EnvConfigMap, !Ref AppEnv, NodeEnv]
-        DATABASE_URL: !Ref DatabaseUrl
+        DATABASE_URL: !If
+          - HasDatabaseSecretArn
+          - !Ref AWS::NoValue
+          - !Ref DatabaseUrl
+        DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+        DATABASE_SSL: !Ref DatabaseSsl
+        DATABASE_POOL_MODE: !Ref DatabasePoolMode
+        DATABASE_CONNECTION_TIMEOUT: !Sub '${DatabaseConnectionTimeout}'
+        DATABASE_STATEMENT_TIMEOUT: !Sub '${DatabaseStatementTimeout}'
         DB_POOL_MAX: !FindInMap [EnvConfigMap, !Ref AppEnv, DbPoolMax]
         COGNITO_REGION: !Ref CognitoRegion
         COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -173,6 +223,32 @@ Resources:
                   - cognito-idp:AdminUpdateUserAttributes
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:cognito-idp:${CognitoRegion}:${AWS::AccountId}:userpool/${CognitoUserPoolId}'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   AuthIdentityFunction:
     Type: AWS::Serverless::Function
@@ -298,6 +374,8 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-academics-vault:log-stream:*'
+        # Existing S3 documents bucket uses SSE-S3 (AES256) by default or optional SSE-KMS (via KmsKeyArn below).
+        # SAM never creates or deletes DocumentsBucketName; this role grants 5-prefix scoped access only.
         - PolicyName: AcademicsVaultS3DocumentsPolicy
           PolicyDocument:
             Version: '2012-10-17'
@@ -315,6 +393,7 @@ Resources:
                       - 'study-resources/*'
                       - 'notes-pool/*'
                       - 'group-attachments/*'
+                      - 'collaborations/*'
               - Sid: ObjectActionsInVaultPrefixesOnly
                 Effect: Allow
                 Action:
@@ -328,6 +407,33 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/study-resources/*'
                   - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/notes-pool/*'
                   - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/group-attachments/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/collaborations/*'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   AcademicsVaultFunction:
     Type: AWS::Serverless::Function
@@ -437,6 +543,32 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-groups-collab:log-stream:*'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   GroupsCollabFunction:
     Type: AWS::Serverless::Function
@@ -507,6 +639,32 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-peer-matching-api:log-stream:*'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   PeerMatchingApiFunction:
     Type: AWS::Serverless::Function

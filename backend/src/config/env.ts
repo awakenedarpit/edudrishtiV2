@@ -55,6 +55,26 @@ export function loadEnvFile(customEnvPath?: string): void {
 
 loadEnvFile();
 
+const databaseSslSchema = z.enum(['verify-full', 'require', 'verify-ca', 'disable']);
+export type DatabaseSslMode = z.infer<typeof databaseSslSchema>;
+
+const databasePoolModeSchema = z.enum(['pooled', 'direct']);
+export type DatabasePoolMode = z.infer<typeof databasePoolModeSchema>;
+
+function isLocalDatabaseUrl(connectionString: string): boolean {
+  if (!connectionString) return false;
+  try {
+    const parsed = new URL(connectionString);
+    const hostname = parsed.hostname.toLowerCase();
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  } catch {
+    return /(localhost|127\.0\.0\.1|::1)/i.test(connectionString);
+  }
+}
+
+const isLambdaEnv = Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+const rawDatabaseSslInput = process.env.DATABASE_SSL?.trim().toLowerCase() || undefined;
+
 const rawEnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -62,6 +82,11 @@ const rawEnvSchema = z.object({
   DB_POOL_MAX: z.coerce.number().int().min(1).max(100).optional(),
   DATABASE_URL: z.string().trim().default(''),
   DATABASE_URL_UNPOOLED: z.string().trim().default(''),
+  DATABASE_SECRET_ARN: z.string().trim().default(''),
+  DATABASE_SSL: databaseSslSchema.optional(),
+  DATABASE_POOL_MODE: databasePoolModeSchema.default('pooled'),
+  DATABASE_CONNECTION_TIMEOUT: z.coerce.number().int().min(1000).max(120000).default(20000),
+  DATABASE_STATEMENT_TIMEOUT: z.coerce.number().int().min(1000).max(120000).default(15000),
   AWS_REGION: z.string().trim().min(1).default('us-east-1'),
   AWS_S3_BUCKET: z.string().trim().min(1).default('edudrishti-dev-documents'),
   COGNITO_REGION: z.string().trim().min(1).default('us-east-1'),
@@ -82,6 +107,14 @@ const parsed = rawEnvSchema.safeParse({
   DATABASE_URL: process.env.DATABASE_URL ?? '',
   DATABASE_URL_UNPOOLED:
     process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '',
+  DATABASE_SECRET_ARN: process.env.DATABASE_SECRET_ARN ?? '',
+  DATABASE_SSL: rawDatabaseSslInput,
+  DATABASE_POOL_MODE:
+    process.env.DATABASE_POOL_MODE?.trim().toLowerCase() || undefined,
+  DATABASE_CONNECTION_TIMEOUT:
+    process.env.DATABASE_CONNECTION_TIMEOUT?.trim() || undefined,
+  DATABASE_STATEMENT_TIMEOUT:
+    process.env.DATABASE_STATEMENT_TIMEOUT?.trim() || undefined,
   AWS_REGION: process.env.AWS_REGION || 'us-east-1',
   AWS_S3_BUCKET:
     process.env.AWS_S3_BUCKET ||
@@ -146,6 +179,12 @@ const resolvedLocalJwtSecret =
 const resolvedAppEnv: 'development' | 'staging' | 'production' =
   raw.APP_ENV ?? (raw.NODE_ENV === 'production' ? 'production' : 'development');
 
+const resolvedDatabaseSsl: DatabaseSslMode =
+  raw.DATABASE_SSL ??
+  (!isLambdaEnv && !raw.DATABASE_SECRET_ARN && isLocalDatabaseUrl(raw.DATABASE_URL)
+    ? 'disable'
+    : 'verify-full');
+
 export interface EnvConfig {
   PORT: number;
   NODE_ENV: 'development' | 'test' | 'production';
@@ -154,6 +193,12 @@ export interface EnvConfig {
   IS_LAMBDA: boolean;
   DATABASE_URL: string;
   DATABASE_URL_UNPOOLED: string;
+  DATABASE_SECRET_ARN: string;
+  DATABASE_SSL: DatabaseSslMode;
+  DATABASE_SSL_EXPLICIT: boolean;
+  DATABASE_POOL_MODE: DatabasePoolMode;
+  DATABASE_CONNECTION_TIMEOUT: number;
+  DATABASE_STATEMENT_TIMEOUT: number;
   AWS_REGION: string;
   AWS_S3_BUCKET: string;
   COGNITO_REGION: string;
@@ -171,9 +216,15 @@ export const env: EnvConfig = {
   NODE_ENV: raw.NODE_ENV,
   APP_ENV: resolvedAppEnv,
   DB_POOL_MAX: raw.DB_POOL_MAX,
-  IS_LAMBDA: Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME),
+  IS_LAMBDA: isLambdaEnv,
   DATABASE_URL: raw.DATABASE_URL,
   DATABASE_URL_UNPOOLED: raw.DATABASE_URL_UNPOOLED || raw.DATABASE_URL,
+  DATABASE_SECRET_ARN: raw.DATABASE_SECRET_ARN,
+  DATABASE_SSL: resolvedDatabaseSsl,
+  DATABASE_SSL_EXPLICIT: Boolean(raw.DATABASE_SSL),
+  DATABASE_POOL_MODE: raw.DATABASE_POOL_MODE,
+  DATABASE_CONNECTION_TIMEOUT: raw.DATABASE_CONNECTION_TIMEOUT,
+  DATABASE_STATEMENT_TIMEOUT: raw.DATABASE_STATEMENT_TIMEOUT,
   AWS_REGION: raw.AWS_REGION,
   AWS_S3_BUCKET: raw.AWS_S3_BUCKET,
   COGNITO_REGION: raw.COGNITO_REGION,
@@ -194,6 +245,12 @@ export const {
   IS_LAMBDA,
   DATABASE_URL,
   DATABASE_URL_UNPOOLED,
+  DATABASE_SECRET_ARN,
+  DATABASE_SSL,
+  DATABASE_SSL_EXPLICIT,
+  DATABASE_POOL_MODE,
+  DATABASE_CONNECTION_TIMEOUT,
+  DATABASE_STATEMENT_TIMEOUT,
   AWS_REGION,
   AWS_S3_BUCKET,
   COGNITO_REGION,

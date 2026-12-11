@@ -27,12 +27,19 @@ import {
   isAllowedMimeTypeForCategory,
   isS3Configured,
   normalizeMimeType,
+  resolveAccessScopeForCategory,
   safeDeleteS3Object,
+  type AccessScope,
   type DbDocumentCategory,
   type FileCategory,
 } from './s3Service';
 
-export type IntentCategory = 'PYQ' | 'RESOURCE' | 'NOTES_POOL' | 'GROUP_FILE';
+export type IntentCategory =
+  | 'PYQ'
+  | 'RESOURCE'
+  | 'NOTES_POOL'
+  | 'GROUP_FILE'
+  | 'COLLAB_FILE';
 export type UploadStatus = 'PENDING_UPLOAD' | 'CONFIRMED' | 'EXPIRED' | 'FAILED';
 
 const FILE_TO_INTENT_CATEGORY: Record<FileCategory, IntentCategory> = {
@@ -40,6 +47,7 @@ const FILE_TO_INTENT_CATEGORY: Record<FileCategory, IntentCategory> = {
   'study-resources': 'RESOURCE',
   'notes-pool': 'NOTES_POOL',
   'group-attachments': 'GROUP_FILE',
+  collaborations: 'COLLAB_FILE',
 };
 
 const INTENT_TO_FILE_CATEGORY: Record<IntentCategory, FileCategory> = {
@@ -47,6 +55,7 @@ const INTENT_TO_FILE_CATEGORY: Record<IntentCategory, FileCategory> = {
   RESOURCE: 'study-resources',
   NOTES_POOL: 'notes-pool',
   GROUP_FILE: 'group-attachments',
+  COLLAB_FILE: 'collaborations',
 };
 
 const INTENT_TO_DOCUMENT_CATEGORY: Record<IntentCategory, DbDocumentCategory> = {
@@ -54,6 +63,7 @@ const INTENT_TO_DOCUMENT_CATEGORY: Record<IntentCategory, DbDocumentCategory> = 
   RESOURCE: 'STUDY_RESOURCE',
   NOTES_POOL: 'NOTES_POOL',
   GROUP_FILE: 'GROUP_FILE',
+  COLLAB_FILE: 'COLLAB_FILE',
 };
 
 const FILTER_TO_DB_CATEGORY: Record<string, DbDocumentCategory> = {
@@ -65,6 +75,8 @@ const FILTER_TO_DB_CATEGORY: Record<string, DbDocumentCategory> = {
   NOTES_POOL: 'NOTES_POOL',
   'group-attachments': 'GROUP_FILE',
   GROUP_FILE: 'GROUP_FILE',
+  collaborations: 'COLLAB_FILE',
+  COLLAB_FILE: 'COLLAB_FILE',
 };
 
 export interface DocumentDto {
@@ -95,6 +107,9 @@ export interface DocumentDto {
   subjectCode?: string;
   examType?: string;
   groupId?: string;
+  collaborationId?: string;
+  visibility?: AccessScope;
+  accessScope?: AccessScope;
   uploadTimestamp: string;
   createdAt: string;
   updatedAt: string;
@@ -125,6 +140,9 @@ export interface RawDocumentRow {
   subject_code: string | null;
   exam_type: string | null;
   group_id: string | null;
+  collaboration_id: string | null;
+  visibility?: AccessScope | null;
+  access_scope?: AccessScope | null;
   upload_timestamp: Date | string;
   created_at: Date | string;
   updated_at: Date | string;
@@ -141,6 +159,8 @@ interface RawPendingIntentRow {
   checksum_sha256: string | null;
   uploaded_by: string | null;
   group_id: string | null;
+  collaboration_id: string | null;
+  access_scope?: AccessScope | null;
   academic_year: string | null;
   branch: string | null;
   semester: number | null;
@@ -184,6 +204,9 @@ export function mapDocumentRow(row: RawDocumentRow): DocumentDto {
     subjectCode: row.subject_code ?? undefined,
     examType: row.exam_type ?? undefined,
     groupId: row.group_id ?? undefined,
+    collaborationId: row.collaboration_id ?? undefined,
+    visibility: row.visibility ?? undefined,
+    accessScope: row.access_scope ?? undefined,
     uploadTimestamp: toIsoString(row.upload_timestamp) ?? new Date().toISOString(),
     createdAt: toIsoString(row.created_at) ?? new Date().toISOString(),
     updatedAt: toIsoString(row.updated_at) ?? new Date().toISOString(),
@@ -217,7 +240,7 @@ function assertUploadPermissionForCategory(
 
   const requiredPerm = requiredPermMap[category];
   if (!requiredPerm) {
-    // 'notes-pool' and 'group-attachments' are allowed for ACTIVE users (group membership checked separately)
+    // 'notes-pool', 'group-attachments', and 'collaborations' are checked separately
     return;
   }
 
@@ -234,6 +257,69 @@ function assertUploadPermissionForCategory(
       'FORBIDDEN_PERMISSION'
     );
   }
+}
+
+async function assertCollaborationAccess(
+  actor: AuthenticatedUser,
+  collaborationId?: string,
+  options: { requireUploadableStatus: boolean } = { requireUploadableStatus: false }
+): Promise<string> {
+  const trimmedCollabId = collaborationId?.trim();
+  if (!trimmedCollabId) {
+    throw new ValidationError(
+      'collaborationId is required when category is collaborations.',
+      { field: 'collaborationId' }
+    );
+  }
+
+  const collabRes = await query<{
+    id: string;
+    requester_id: string;
+    candidate_id: string;
+    status: string;
+  }>(
+    `SELECT id, requester_id, candidate_id, status
+     FROM peer_collaborations
+     WHERE id = $1
+     LIMIT 1`,
+    [trimmedCollabId]
+  );
+  const collab = collabRes.rows[0];
+  if (!collab) {
+    throw new NotFoundError(
+      'Referenced peer collaboration was not found.',
+      'COLLABORATION_NOT_FOUND'
+    );
+  }
+
+  const isParticipant =
+    collab.requester_id === actor.id || collab.candidate_id === actor.id;
+  if (!isParticipant) {
+    throw new ForbiddenError(
+      'Only collaboration participants can access or upload collaboration files.',
+      'COLLABORATION_PARTICIPANT_REQUIRED'
+    );
+  }
+
+  if (options.requireUploadableStatus) {
+    if (collab.status !== 'Active' && collab.status !== 'Paused') {
+      throw new ConflictError(
+        `Cannot upload files to a collaboration with status '${collab.status}'.`,
+        'COLLABORATION_NOT_ACTIVE'
+      );
+    }
+  } else if (
+    collab.status !== 'Active' &&
+    collab.status !== 'Paused' &&
+    collab.status !== 'Completed'
+  ) {
+    throw new ForbiddenError(
+      'Cannot access files of a cancelled collaboration.',
+      'COLLABORATION_CANCELLED'
+    );
+  }
+
+  return trimmedCollabId;
 }
 
 async function assertGroupUploadAccess(
@@ -322,6 +408,12 @@ export async function assertCanViewFile(
         'GROUP_MEMBERSHIP_REQUIRED'
       );
     }
+  }
+
+  if (doc.category === 'COLLAB_FILE') {
+    await assertCollaborationAccess(actor, doc.collaboration_id ?? undefined, {
+      requireUploadableStatus: false,
+    });
   }
 }
 
@@ -424,6 +516,7 @@ export async function requestUploadUrl(
     subjectCode?: string;
     examType?: string;
     groupId?: string;
+    collaborationId?: string;
   }
 ): Promise<{
   intentId: string;
@@ -445,6 +538,15 @@ export async function requestUploadUrl(
     validatedGroupId = await assertGroupUploadAccess(actor, payload.groupId);
   }
 
+  let validatedCollaborationId: string | null = null;
+  if (payload.category === 'collaborations') {
+    validatedCollaborationId = await assertCollaborationAccess(
+      actor,
+      payload.collaborationId,
+      { requireUploadableStatus: true }
+    );
+  }
+
   const presigned = await createPresignedUploadUrl({
     category: payload.category,
     fileName: payload.fileName,
@@ -453,6 +555,7 @@ export async function requestUploadUrl(
     academicYear: payload.academicYear,
     branch: payload.branch,
     groupId: validatedGroupId ?? undefined,
+    collaborationId: validatedCollaborationId ?? undefined,
   });
 
   // Lazy best-effort cleanup of expired intents (non-blocking if S3 delete fails)
@@ -466,6 +569,7 @@ export async function requestUploadUrl(
 
   const intentId = `intent-${randomUUID()}`;
   const intentCategory = FILE_TO_INTENT_CATEGORY[payload.category];
+  const accessScope = resolveAccessScopeForCategory(payload.category);
   const expectedSizeBytes =
     payload.fileSizeBytes && payload.fileSizeBytes > 0
       ? payload.fileSizeBytes
@@ -476,14 +580,16 @@ export async function requestUploadUrl(
     `INSERT INTO pending_upload_intents (
        id, object_key, bucket_name, category, original_filename,
        expected_mime_type, expected_size_bytes, checksum_sha256,
-       uploaded_by, group_id, academic_year, branch, semester,
+       uploaded_by, group_id, collaboration_id, access_scope,
+       academic_year, branch, semester,
        subject_name, subject_code, subject_id, exam_type, status, expires_at
      )
      VALUES (
        $1, $2, $3, $4, $5,
        $6, $7, $8,
-       $9, $10, $11, $12, $13,
-       $14, $15, $16, $17, 'PENDING', NOW() + INTERVAL '15 minutes'
+       $9, $10, $11, $12,
+       $13, $14, $15,
+       $16, $17, $18, $19, 'PENDING', NOW() + INTERVAL '15 minutes'
      )`,
     [
       intentId,
@@ -496,6 +602,8 @@ export async function requestUploadUrl(
       payload.checksumSha256?.trim() ?? null,
       actor.id,
       validatedGroupId,
+      validatedCollaborationId,
+      accessScope,
       payload.academicYear?.trim() ?? null,
       payload.branch?.trim() ?? null,
       payload.semester ?? null,
@@ -600,6 +708,7 @@ export async function confirmUpload(
     resourceType?: 'Notes' | 'PDF Guide' | 'Lab Manual' | 'Question Bank';
     tags?: string[];
     groupId?: string;
+    collaborationId?: string;
   }
 ): Promise<{
   document: DocumentDto;
@@ -632,6 +741,15 @@ export async function confirmUpload(
 
   if (intent.uploaded_by !== actor.id && actor.role !== 'SUPER_ADMIN') {
     throw new ForbiddenError('You are not authorized to confirm this upload.');
+  }
+
+  let resolvedCollaborationId: string | null = null;
+  if (intent.category === 'COLLAB_FILE') {
+    resolvedCollaborationId = await assertCollaborationAccess(
+      actor,
+      intent.collaboration_id || payload.collaborationId?.trim() || undefined,
+      { requireUploadableStatus: true }
+    );
   }
 
   if (intent.status !== 'PENDING') {
@@ -711,6 +829,7 @@ export async function confirmUpload(
   }
 
   const docCategory = INTENT_TO_DOCUMENT_CATEGORY[intent.category];
+  const resolvedAccessScope = resolveAccessScopeForCategory(docCategory);
   const resolvedYear =
     payload.academicYear?.trim() || intent.academic_year || '2025-26';
   const resolvedBranch =
@@ -768,13 +887,15 @@ export async function confirmUpload(
          id, original_filename, object_key, bucket_name, file_size_bytes, mime_type,
          uploaded_by, category, approval_status, upload_status, checksum_sha256,
          etag, verified_at, academic_year, branch, branch_id, semester, semester_id,
-         subject_id, subject_name, subject_code, exam_type, group_id
+         subject_id, subject_name, subject_code, exam_type, group_id,
+         collaboration_id, visibility, access_scope
        )
        VALUES (
          $1, $2, $3, $4, $5, $6,
          $7, $8, $9, 'CONFIRMED', $10,
          $11, NOW(), $12, $13, $14, $15, $16,
-         $17, $18, $19, $20, $21
+         $17, $18, $19, $20, $21,
+         $22, $23, $24
        )
        RETURNING *`,
       [
@@ -799,6 +920,9 @@ export async function confirmUpload(
         resolvedSubjectCode,
         docCategory === 'PYQ' ? resolvedExamType : intent.exam_type,
         resolvedGroupId,
+        resolvedCollaborationId,
+        resolvedAccessScope,
+        resolvedAccessScope,
       ]
     );
 
@@ -904,7 +1028,7 @@ export async function confirmUpload(
         category:
           docCategory === 'PYQ'
             ? 'pyq'
-            : docCategory === 'GROUP_FILE'
+            : docCategory === 'GROUP_FILE' || docCategory === 'COLLAB_FILE'
               ? 'collaboration'
               : 'resource',
         metadata: {
@@ -912,6 +1036,8 @@ export async function confirmUpload(
           documentId: doc.id,
           fileSizeBytes: head.contentLength,
           approvalStatus: resolvedApprovalStatus,
+          accessScope: resolvedAccessScope,
+          collaborationId: resolvedCollaborationId ?? undefined,
           metadataId,
         },
       },
@@ -933,6 +1059,7 @@ export async function listFiles(
   filters: {
     category?: string;
     groupId?: string;
+    collaborationId?: string;
     uploadedBy?: string;
     branch?: string;
     semester?: number;
@@ -961,6 +1088,12 @@ export async function listFiles(
   const conditions: string[] = [`d.upload_status = 'CONFIRMED'`];
   const values: unknown[] = [];
 
+  if (filters.collaborationId) {
+    await assertCollaborationAccess(actor, filters.collaborationId, {
+      requireUploadableStatus: false,
+    });
+  }
+
   if (actor.role === 'STUDENT') {
     if (filters.groupId) {
       const memRes = await query<{ id: string }>(
@@ -978,6 +1111,12 @@ export async function listFiles(
       conditions.push(
         `(d.approval_status = 'APPROVED' OR (d.approval_status = 'PENDING' AND d.uploaded_by = $${actorIdx}))`
       );
+    } else if (filters.collaborationId) {
+      values.push(actor.id);
+      const actorIdx = values.length;
+      conditions.push(
+        `(d.approval_status = 'APPROVED' OR (d.approval_status = 'PENDING' AND d.uploaded_by = $${actorIdx}))`
+      );
     } else {
       values.push(actor.id);
       const actorIdx = values.length;
@@ -988,6 +1127,17 @@ export async function listFiles(
           AND EXISTS (
             SELECT 1 FROM group_memberships gm
             WHERE gm.group_id = d.group_id AND gm.user_id = $${actorIdx}
+          )
+          AND (d.approval_status = 'APPROVED' OR (d.approval_status = 'PENDING' AND d.uploaded_by = $${actorIdx}))
+        )
+        OR (
+          d.category = 'COLLAB_FILE'
+          AND d.collaboration_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM peer_collaborations pc
+            WHERE pc.id = d.collaboration_id
+              AND (pc.requester_id = $${actorIdx} OR pc.candidate_id = $${actorIdx})
+              AND pc.status IN ('Active', 'Paused', 'Completed')
           )
           AND (d.approval_status = 'APPROVED' OR (d.approval_status = 'PENDING' AND d.uploaded_by = $${actorIdx}))
         )
@@ -1018,6 +1168,15 @@ export async function listFiles(
       adminClauses.push(`d.category IN ('STUDY_RESOURCE', 'NOTES_POOL')`);
     }
     conditions.push(`(${adminClauses.join(' OR ')})`);
+    conditions.push(
+      `(d.category <> 'COLLAB_FILE' OR (d.collaboration_id IS NOT NULL AND EXISTS (SELECT 1 FROM peer_collaborations pc WHERE pc.id = d.collaboration_id AND (pc.requester_id = $${actorIdx} OR pc.candidate_id = $${actorIdx}) AND pc.status IN ('Active', 'Paused', 'Completed'))))`
+    );
+  } else {
+    values.push(actor.id);
+    const actorIdx = values.length;
+    conditions.push(
+      `(d.category <> 'COLLAB_FILE' OR (d.collaboration_id IS NOT NULL AND EXISTS (SELECT 1 FROM peer_collaborations pc WHERE pc.id = d.collaboration_id AND (pc.requester_id = $${actorIdx} OR pc.candidate_id = $${actorIdx}) AND pc.status IN ('Active', 'Paused', 'Completed'))))`
+    );
   }
 
   if (filters.category) {
@@ -1031,6 +1190,11 @@ export async function listFiles(
   if (filters.groupId) {
     values.push(filters.groupId);
     conditions.push(`d.group_id = $${values.length}`);
+  }
+
+  if (filters.collaborationId) {
+    values.push(filters.collaborationId);
+    conditions.push(`d.collaboration_id = $${values.length}`);
   }
 
   if (filters.uploadedBy) {
@@ -1255,7 +1419,7 @@ export async function updateFileApproval(
         category:
           doc.category === 'PYQ'
             ? 'pyq'
-            : doc.category === 'GROUP_FILE'
+            : doc.category === 'GROUP_FILE' || doc.category === 'COLLAB_FILE'
               ? 'collaboration'
               : 'resource',
         metadata: {
@@ -1278,80 +1442,117 @@ export async function deleteFileById(
   actor: AuthenticatedUser,
   documentId: string
 ): Promise<{ deleted: true; id: string; objectKey: string }> {
-  const res = await query<RawDocumentRow>(
-    'SELECT * FROM documents WHERE id = $1 LIMIT 1',
-    [documentId]
-  );
-  const doc = res.rows[0];
-  if (!doc) {
-    throw new NotFoundError('Document not found.');
-  }
-
-  const isSuperAdmin = actor.role === 'SUPER_ADMIN';
-  const isOwner = Boolean(doc.uploaded_by && doc.uploaded_by === actor.id);
-
-  let allowed = false;
-  if (isSuperAdmin) {
-    allowed = true;
-  } else if (
-    isOwner &&
-    (doc.category === 'NOTES_POOL' || doc.category === 'GROUP_FILE')
-  ) {
-    allowed = true;
-  } else if (doc.category === 'GROUP_FILE' && doc.group_id) {
-    const grpRes = await query<{
-      creator_id: string | null;
-      status: string;
-      member_role: string | null;
-    }>(
-      `SELECT sg.creator_id, sg.status, gm.member_role
-       FROM study_groups sg
-       LEFT JOIN group_memberships gm
-         ON gm.group_id = sg.id AND gm.user_id = $2
-       WHERE sg.id = $1
-       LIMIT 1`,
-      [doc.group_id, actor.id]
+  return withTransaction(async (client) => {
+    const res = await client.query<RawDocumentRow>(
+      'SELECT * FROM documents WHERE id = $1 FOR UPDATE',
+      [documentId]
     );
-    const grp = grpRes.rows[0];
-    if (
-      grp &&
-      grp.status === 'ACTIVE' &&
-      (grp.creator_id === actor.id || grp.member_role === 'CREATOR')
+    const doc = res.rows[0];
+    if (!doc) {
+      throw new NotFoundError('Document not found.');
+    }
+
+    const isSuperAdmin = actor.role === 'SUPER_ADMIN';
+    const isOwner = Boolean(doc.uploaded_by && doc.uploaded_by === actor.id);
+
+    let allowed = false;
+    if (isSuperAdmin) {
+      allowed = true;
+    } else if (
+      isOwner &&
+      (doc.category === 'NOTES_POOL' ||
+        doc.category === 'GROUP_FILE' ||
+        doc.category === 'COLLAB_FILE')
     ) {
       allowed = true;
+    } else if (doc.category === 'COLLAB_FILE' && doc.collaboration_id) {
+      const collabRes = await client.query<{
+        requester_id: string;
+        candidate_id: string;
+      }>(
+        `SELECT requester_id, candidate_id
+         FROM peer_collaborations
+         WHERE id = $1
+         LIMIT 1`,
+        [doc.collaboration_id]
+      );
+      const collab = collabRes.rows[0];
+      if (
+        collab &&
+        (collab.requester_id === actor.id || collab.candidate_id === actor.id)
+      ) {
+        allowed = true;
+      }
+    } else if (doc.category === 'GROUP_FILE' && doc.group_id) {
+      const grpRes = await client.query<{
+        creator_id: string | null;
+        status: string;
+        member_role: string | null;
+      }>(
+        `SELECT sg.creator_id, sg.status, gm.member_role
+         FROM study_groups sg
+         LEFT JOIN group_memberships gm
+           ON gm.group_id = sg.id AND gm.user_id = $2
+         WHERE sg.id = $1
+         LIMIT 1`,
+        [doc.group_id, actor.id]
+      );
+      const grp = grpRes.rows[0];
+      if (
+        grp &&
+        grp.status === 'ACTIVE' &&
+        (grp.creator_id === actor.id || grp.member_role === 'CREATOR')
+      ) {
+        allowed = true;
+      }
+    } else if (actor.role === 'ADMIN') {
+      allowed = hasCategoryAdminPermission(actor, doc.category);
     }
-  } else if (actor.role === 'ADMIN') {
-    allowed = hasCategoryAdminPermission(actor, doc.category);
-  }
 
-  if (!allowed) {
-    throw new ForbiddenError(
-      'You do not have permission to delete this document.',
-      'FORBIDDEN_PERMISSION'
+    if (!allowed) {
+      throw new ForbiddenError(
+        'You do not have permission to delete this document.',
+        'FORBIDDEN_PERMISSION'
+      );
+    }
+
+    const deletedRes = await client.query<{ id: string }>(
+      'DELETE FROM documents WHERE id = $1 RETURNING id',
+      [doc.id]
     );
-  }
+    if (!deletedRes.rows[0]) {
+      throw new NotFoundError('Document not found.');
+    }
 
-  await deleteS3Object({
-    objectKey: doc.object_key,
-    bucketName: doc.bucket_name || env.AWS_S3_BUCKET,
+    await writeAuditLog(
+      {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action: `Deleted file ${doc.original_filename}`,
+        target: doc.object_key,
+        category:
+          doc.category === 'PYQ'
+            ? 'pyq'
+            : doc.category === 'GROUP_FILE' || doc.category === 'COLLAB_FILE'
+              ? 'collaboration'
+              : 'resource',
+        metadata: {
+          documentId: doc.id,
+          collaborationId: doc.collaboration_id ?? undefined,
+        },
+      },
+      client
+    );
+
+    // Execute S3 deletion inside the transaction right before COMMIT so:
+    // - DB DELETE failure aborts before touching S3
+    // - S3 deletion failure triggers ROLLBACK and preserves DB metadata
+    await deleteS3Object({
+      objectKey: doc.object_key,
+      bucketName: doc.bucket_name || env.AWS_S3_BUCKET,
+    });
+
+    return { deleted: true, id: doc.id, objectKey: doc.object_key };
   });
-
-  await query('DELETE FROM documents WHERE id = $1', [doc.id]);
-
-  await writeAuditLog({
-    actorId: actor.id,
-    actorName: actor.name,
-    actorRole: actor.role,
-    action: `Deleted file ${doc.original_filename}`,
-    target: doc.object_key,
-    category:
-      doc.category === 'PYQ'
-        ? 'pyq'
-        : doc.category === 'GROUP_FILE'
-          ? 'collaboration'
-          : 'resource',
-    metadata: { documentId: doc.id },
-  });
-
-  return { deleted: true, id: doc.id, objectKey: doc.object_key };
 }

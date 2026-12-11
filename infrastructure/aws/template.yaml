@@ -1,10 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  EduDrishti Phase 2 AWS SAM Infrastructure Template
+  EduDrishti Phase 3 AWS SAM Infrastructure Template
   (Private S3 + CloudFront OAC + Security Response Headers + API Gateway HTTP API
-  with Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions + CloudWatch + Least-Privilege IAM).
-  Phase 3 resources (Aurora, RDS Proxy, EventBridge, SQS, SNS/SES) are intentionally excluded.
+  with Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions + External Neon
+  PostgreSQL via Secrets Manager / KMS + 5-Prefix Private S3 Vault + CloudWatch + Least-Privilege IAM).
+  Aurora, RDS, RDS Proxy, EventBridge workers, SQS, and SNS/SES are intentionally excluded.
 
 Parameters:
   AppEnv:
@@ -35,13 +36,63 @@ Parameters:
 
   DatabaseUrl:
     Type: String
+    Default: ''
     NoEcho: true
-    MinLength: 1
-    Description: Pooled PostgreSQL connection URI injected at deploy time (never committed in plaintext).
+    Description: >
+      Development / Render-compatible fallback PostgreSQL connection URI when
+      DatabaseSecretArn is empty (never committed in plaintext).
 
+  DatabaseSecretArn:
+    Type: String
+    Default: ''
+    Description: >
+      Optional AWS Secrets Manager secret ARN holding the external Neon DATABASE_URL
+      in production.
+
+  DatabaseSsl:
+    Type: String
+    Default: verify-full
+    AllowedValues:
+      - verify-full
+      - require
+      - verify-ca
+      - disable
+    Description: PostgreSQL TLS verification mode for external Neon connections.
+
+  DatabasePoolMode:
+    Type: String
+    Default: pooled
+    AllowedValues:
+      - pooled
+      - direct
+    Description: External Neon PostgreSQL connection mode (pooled or direct).
+
+  DatabaseConnectionTimeout:
+    Type: Number
+    Default: 20000
+    MinValue: 1000
+    MaxValue: 120000
+    Description: PostgreSQL connection establishment timeout in milliseconds.
+
+  DatabaseStatementTimeout:
+    Type: Number
+    Default: 15000
+    MinValue: 1000
+    MaxValue: 120000
+    Description: PostgreSQL statement execution timeout in milliseconds.
+
+  KmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >
+      Optional AWS KMS customer-managed key (CMK) ARN for Secrets Manager and
+      optional S3 SSE-KMS decryption.
+
+  # Existing private S3 documents vault bucket (never created or deleted by SAM).
+  # Uses SSE-S3 (AES256) by default or optional SSE-KMS when KmsKeyArn is provided.
   DocumentsBucketName:
     Type: String
-    Default: edudrishti-dev-documents
+    Default: edudrishti-dev-documents-267191325747-us-east-1-an
     MinLength: 3
     MaxLength: 63
     Description: Name of the EXISTING private S3 documents vault bucket (this template does NOT create or delete it).
@@ -94,6 +145,8 @@ Conditions:
   HasCustomDomain: !And
     - !Not [!Equals [!Ref CustomDomainName, '']]
     - !Not [!Equals [!Ref AcmCertificateArn, '']]
+  HasDatabaseSecretArn: !Not [!Equals [!Ref DatabaseSecretArn, '']]
+  HasKmsKeyArn: !Not [!Equals [!Ref KmsKeyArn, '']]
 
 Globals:
   Function:
@@ -106,7 +159,15 @@ Globals:
       Variables:
         APP_ENV: !Ref AppEnv
         NODE_ENV: !FindInMap [EnvConfigMap, !Ref AppEnv, NodeEnv]
-        DATABASE_URL: !Ref DatabaseUrl
+        DATABASE_URL: !If
+          - HasDatabaseSecretArn
+          - !Ref AWS::NoValue
+          - !Ref DatabaseUrl
+        DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+        DATABASE_SSL: !Ref DatabaseSsl
+        DATABASE_POOL_MODE: !Ref DatabasePoolMode
+        DATABASE_CONNECTION_TIMEOUT: !Sub '${DatabaseConnectionTimeout}'
+        DATABASE_STATEMENT_TIMEOUT: !Sub '${DatabaseStatementTimeout}'
         DB_POOL_MAX: !FindInMap [EnvConfigMap, !Ref AppEnv, DbPoolMax]
         COGNITO_REGION: !Ref CognitoRegion
         COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -376,6 +437,32 @@ Resources:
                   - cognito-idp:AdminUpdateUserAttributes
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:cognito-idp:${CognitoRegion}:${AWS::AccountId}:userpool/${CognitoUserPoolId}'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   AuthIdentityFunction:
     Type: AWS::Serverless::Function
@@ -503,6 +590,8 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-academics-vault:log-stream:*'
+        # Existing S3 documents bucket uses SSE-S3 (AES256) by default or optional SSE-KMS (via KmsKeyArn below).
+        # SAM never creates or deletes DocumentsBucketName; this role grants 5-prefix scoped access only.
         - PolicyName: AcademicsVaultS3DocumentsPolicy
           PolicyDocument:
             Version: '2012-10-17'
@@ -520,6 +609,7 @@ Resources:
                       - 'study-resources/*'
                       - 'notes-pool/*'
                       - 'group-attachments/*'
+                      - 'collaborations/*'
               - Sid: ObjectActionsInVaultPrefixesOnly
                 Effect: Allow
                 Action:
@@ -533,6 +623,33 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/study-resources/*'
                   - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/notes-pool/*'
                   - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/group-attachments/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${DocumentsBucketName}/collaborations/*'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   AcademicsVaultFunction:
     Type: AWS::Serverless::Function
@@ -644,6 +761,32 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-groups-collab:log-stream:*'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   GroupsCollabFunction:
     Type: AWS::Serverless::Function
@@ -716,6 +859,32 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-peer-matching-api:log-stream:*'
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
 
   PeerMatchingApiFunction:
     Type: AWS::Serverless::Function

@@ -27,6 +27,7 @@ import type {
   CreateStudentAccountPayload,
   CreateStudyResourcePayload,
   CreateSubjectPayload,
+  DocumentAccessScope,
   DocumentRecord,
   GroupJoinPolicy,
   GroupJoinRequest,
@@ -417,6 +418,22 @@ function normalizeApprovalStatus(raw: unknown): ApprovalStatus | undefined {
   return undefined;
 }
 
+function normalizeDocumentAccessScope(
+  raw: unknown
+): DocumentAccessScope | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const upper = raw.trim().toUpperCase();
+  if (
+    upper === 'PUBLIC' ||
+    upper === 'GROUP_ONLY' ||
+    upper === 'COLLABORATION_ONLY' ||
+    upper === 'PRIVATE'
+  ) {
+    return upper;
+  }
+  return undefined;
+}
+
 function mapRawDocument(raw: Record<string, unknown>): DocumentRecord {
   const fileSizeBytes =
     typeof raw.fileSizeBytes === 'number'
@@ -492,6 +509,13 @@ function mapRawDocument(raw: Record<string, unknown>): DocumentRecord {
       : raw.group_id
         ? String(raw.group_id)
         : undefined,
+    collaborationId: raw.collaborationId
+      ? String(raw.collaborationId)
+      : raw.collaboration_id
+        ? String(raw.collaboration_id)
+        : undefined,
+    visibility: normalizeDocumentAccessScope(raw.visibility),
+    accessScope: normalizeDocumentAccessScope(raw.accessScope ?? raw.access_scope),
     checksumSha256: raw.checksumSha256
       ? String(raw.checksumSha256)
       : raw.checksum_sha256
@@ -3154,6 +3178,13 @@ export const apiClient = {
     payload: PresignFileUploadPayload,
     idToken?: string
   ): Promise<PresignFileUploadResponse> {
+    const body: PresignFileUploadPayload = {
+      ...payload,
+      ...(payload.groupId ? { groupId: payload.groupId.trim() } : {}),
+      ...(payload.collaborationId
+        ? { collaborationId: payload.collaborationId.trim() }
+        : {}),
+    };
     const res = await request<
       PresignFileUploadResponse & {
         s3Key?: string;
@@ -3162,7 +3193,7 @@ export const apiClient = {
       }
     >('/files/upload-url', {
       method: 'POST',
-      body: payload,
+      body,
       idToken,
     });
     const objectKey = res.objectKey ?? res.s3Key ?? '';
@@ -3189,8 +3220,15 @@ export const apiClient = {
     note?: NotesPoolItem;
     item?: Record<string, unknown>;
   }> {
-    const { category: _category, ...body } = payload;
+    const { category: _category, ...rest } = payload;
     void _category;
+    const body = {
+      ...rest,
+      ...(rest.groupId ? { groupId: rest.groupId.trim() } : {}),
+      ...(rest.collaborationId
+        ? { collaborationId: rest.collaborationId.trim() }
+        : {}),
+    };
     const res = await request<Record<string, unknown>>('/files/confirm-upload', {
       method: 'POST',
       body,
@@ -3236,7 +3274,15 @@ export const apiClient = {
     idToken?: string
   ): Promise<PaginatedFilesResponse> {
     const qs = buildQuery(
-      query as Record<string, string | number | boolean | undefined> | undefined
+      query
+        ? {
+            ...(query as Record<string, string | number | boolean | undefined>),
+            ...(query.groupId ? { groupId: query.groupId.trim() } : {}),
+            ...(query.collaborationId
+              ? { collaborationId: query.collaborationId.trim() }
+              : {}),
+          }
+        : undefined
     );
     const res = await request<
       | Record<string, unknown>[]

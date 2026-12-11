@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CalendarCheck2,
@@ -8,32 +8,41 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
+  FileText,
   Globe,
   Handshake,
   History,
   Loader2,
+  Lock,
   MapPin,
   MessageSquareHeart,
+  Paperclip,
   PauseCircle,
   PlayCircle,
   RefreshCw,
   Star,
+  Trash2,
+  Upload,
   UserCheck,
   X,
   XCircle,
 } from 'lucide-react';
-import { apiClient } from '../../services/apiClient';
+import { useAppContext } from '../../context/AppContext';
+import { ApiClientError, apiClient, validateUploadFile } from '../../services/apiClient';
 import type {
   CollaborationFeedback,
   CollaborationSession,
   CollaborationSessionStatus,
   CollaborationStatus,
   CreateCollaborationSessionPayload,
+  DocumentRecord,
   PeerCollaboration,
   PeerCollaborationDetail,
   RespondCollaborationSessionPayload,
   SubmitCollaborationFeedbackPayload,
+  UploadProgressState,
 } from '../../types';
 import {
   ConfirmDialog,
@@ -107,6 +116,13 @@ function isSafeHttpUrl(value?: string): boolean {
   }
 }
 
+function formatCollabDocError(err: unknown, fallback: string): string {
+  if (err instanceof ApiClientError && err.code === 'S3_NOT_CONFIGURED') {
+    return 'AWS S3 storage is not configured on the backend (S3_NOT_CONFIGURED). Configure AWS_S3_BUCKET and AWS credentials to enable collaboration document sharing.';
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
 export interface CollaborationDetailModalProps {
   isOpen: boolean;
   collaborationId: string | null;
@@ -168,6 +184,35 @@ export function CollaborationDetailModal({
   const [confirmCancelSession, setConfirmCancelSession] =
     useState<CollaborationSession | null>(null);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
+
+  const {
+    listCollaborationDocuments,
+    uploadCollaborationDocument,
+    getCollaborationDocumentDownloadUrl,
+    deleteCollaborationDocument,
+  } = useAppContext();
+
+  const docInputRef = useRef<HTMLInputElement | null>(null);
+  const [docsState, setDocsState] = useState<{
+    collabId: string | null;
+    items: DocumentRecord[];
+    error: string | null;
+  }>({
+    collabId: null,
+    items: [],
+    error: null,
+  });
+  const [isRefreshingDocs, setIsRefreshingDocs] = useState(false);
+  const [selectedDocFile, setSelectedDocFile] = useState<File | null>(null);
+  const [isUploadingDoc, setIsUploadingDoc] = useState(false);
+  const [docUploadProgress, setDocUploadProgress] =
+    useState<UploadProgressState | null>(null);
+  const [docUploadError, setDocUploadError] = useState<string | null>(null);
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+  const [deleteDocTarget, setDeleteDocTarget] = useState<DocumentRecord | null>(
+    null
+  );
+  const [isDeletingDoc, setIsDeletingDoc] = useState(false);
 
   const onCollaborationUpdatedRef = useRef(onCollaborationUpdated);
   useEffect(() => {
@@ -434,9 +479,211 @@ export function CollaborationDetailModal({
   };
 
   const collab = detail?.collaboration;
+  const isParticipant = Boolean(
+    collab &&
+      currentUserId &&
+      (collab.requesterId === currentUserId ||
+        collab.candidateId === currentUserId)
+  );
   const myRole =
     collab && collab.requesterId === currentUserId ? 'Requester' : 'Candidate';
   const peerRole = myRole === 'Requester' ? 'Candidate' : 'Requester';
+
+  const collabDocs =
+    collab?.id && docsState.collabId === collab.id ? docsState.items : [];
+  const docsError =
+    collab?.id && docsState.collabId === collab.id ? docsState.error : null;
+  const loadingDocs = Boolean(
+    isOpen &&
+      collab?.id &&
+      isParticipant &&
+      (isRefreshingDocs || docsState.collabId !== collab.id)
+  );
+
+  const fetchCollabDocuments = useCallback(
+    async (targetCollabId: string) => {
+      try {
+        const docs = await listCollaborationDocuments(targetCollabId);
+        return { ok: true as const, docs };
+      } catch (err) {
+        return {
+          ok: false as const,
+          message: formatCollabDocError(
+            err,
+            'Unable to load shared collaboration documents.'
+          ),
+        };
+      }
+    },
+    [listCollaborationDocuments]
+  );
+
+  const loadCollabDocuments = useCallback(
+    async (targetCollabId: string) => {
+      setIsRefreshingDocs(true);
+      const result = await fetchCollabDocuments(targetCollabId);
+      if (result.ok) {
+        setDocsState({
+          collabId: targetCollabId,
+          items: result.docs,
+          error: null,
+        });
+      } else {
+        setDocsState((prev) => ({
+          collabId: targetCollabId,
+          items: prev.collabId === targetCollabId ? prev.items : [],
+          error: result.message,
+        }));
+      }
+      setIsRefreshingDocs(false);
+    },
+    [fetchCollabDocuments]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !collab?.id || !isParticipant) {
+      return;
+    }
+    const targetCollabId = collab.id;
+    let cancelled = false;
+    void fetchCollabDocuments(targetCollabId).then((result) => {
+      if (cancelled) return;
+      if (result.ok) {
+        setDocsState({
+          collabId: targetCollabId,
+          items: result.docs,
+          error: null,
+        });
+      } else {
+        setDocsState({
+          collabId: targetCollabId,
+          items: [],
+          error: result.message,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [collab?.id, fetchCollabDocuments, isOpen, isParticipant]);
+
+  const handleUploadCollabDoc = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!collab || !isParticipant || isUploadingDoc) return;
+    setDocUploadError(null);
+
+    if (!selectedDocFile) {
+      setDocUploadError('Please select a file to upload.');
+      return;
+    }
+
+    const validationError = validateUploadFile(selectedDocFile, 'general');
+    if (validationError) {
+      setDocUploadError(validationError);
+      return;
+    }
+
+    setIsUploadingDoc(true);
+    setDocUploadProgress({
+      phase: 'presigning',
+      percent: 0,
+      label: 'Requesting presigned URL...',
+    });
+
+    try {
+      const uploaded = await uploadCollaborationDocument(
+        collab.id,
+        selectedDocFile,
+        setDocUploadProgress
+      );
+      setDocsState((prev) => {
+        const currentItems = prev.collabId === collab.id ? prev.items : [];
+        return {
+          collabId: collab.id,
+          items: [
+            uploaded,
+            ...currentItems.filter((item) => item.id !== uploaded.id),
+          ],
+          error: null,
+        };
+      });
+      setSelectedDocFile(null);
+      if (docInputRef.current) {
+        docInputRef.current.value = '';
+      }
+    } catch (err) {
+      const message = formatCollabDocError(
+        err,
+        'Unable to upload collaboration document.'
+      );
+      setDocUploadError(message);
+      onNotify(message, 'error');
+    } finally {
+      setIsUploadingDoc(false);
+      setDocUploadProgress(null);
+    }
+  };
+
+  const handleDownloadCollabDoc = async (doc: DocumentRecord) => {
+    if (!collab) return;
+    setDownloadingDocId(doc.id);
+    setDocsState((prev) =>
+      prev.collabId === collab.id ? { ...prev, error: null } : prev
+    );
+    try {
+      const { url } = await getCollaborationDocumentDownloadUrl(
+        doc.id,
+        doc.originalFilename
+      );
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      const message = formatCollabDocError(
+        err,
+        'Unable to generate presigned download URL.'
+      );
+      setDocsState((prev) => ({
+        collabId: collab.id,
+        items: prev.collabId === collab.id ? prev.items : [],
+        error: message,
+      }));
+      onNotify(message, 'error');
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
+
+  const handleConfirmDeleteCollabDoc = async () => {
+    if (!collab || !deleteDocTarget || isDeletingDoc) return;
+    setIsDeletingDoc(true);
+    setDocsState((prev) =>
+      prev.collabId === collab.id ? { ...prev, error: null } : prev
+    );
+    try {
+      await deleteCollaborationDocument(deleteDocTarget.id);
+      setDocsState((prev) => ({
+        collabId: collab.id,
+        items:
+          prev.collabId === collab.id
+            ? prev.items.filter((item) => item.id !== deleteDocTarget.id)
+            : [],
+        error: null,
+      }));
+      setDeleteDocTarget(null);
+    } catch (err) {
+      const message = formatCollabDocError(
+        err,
+        'Unable to delete collaboration document.'
+      );
+      setDocsState((prev) => ({
+        collabId: collab.id,
+        items: prev.collabId === collab.id ? prev.items : [],
+        error: message,
+      }));
+      onNotify(message, 'error');
+    } finally {
+      setIsDeletingDoc(false);
+    }
+  };
 
   return (
     <>
@@ -501,7 +748,12 @@ export function CollaborationDetailModal({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void loadDetail()}
+                    onClick={() => {
+                      void loadDetail();
+                      if (isParticipant) {
+                        void loadCollabDocuments(collab.id);
+                      }
+                    }}
                     disabled={loading}
                     title="Refresh collaboration details"
                     className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-container)] disabled:opacity-50 cursor-pointer"
@@ -1029,6 +1281,247 @@ export function CollaborationDetailModal({
               )}
             </section>
 
+            {/* Shared Collaboration Documents Section (Visible ONLY to Participants) */}
+            {isParticipant && (
+              <section className="space-y-4 border-t border-[var(--color-border)] pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Paperclip
+                      className="h-5 w-5 text-[var(--color-info)]"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <h3 className="font-display text-base font-bold text-[var(--color-text-primary)]">
+                        Shared Collaboration Documents
+                      </h3>
+                      <p className="text-xs text-[var(--color-text-muted)]">
+                        Private study notes and worksheets scoped strictly to this collaboration via Amazon S3.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--color-text-secondary)]">
+                      <Lock className="h-3 w-3" aria-hidden="true" />
+                      <span>Participants only</span>
+                    </span>
+                    <span className="font-mono-meta rounded-full bg-[var(--color-surface-container)] px-2.5 py-0.5 text-xs font-semibold text-[var(--color-text-secondary)]">
+                      {collabDocs.length} file{collabDocs.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                </div>
+
+                {collab.status === 'Active' || collab.status === 'Paused' ? (
+                  <form
+                    onSubmit={handleUploadCollabDoc}
+                    className="space-y-3 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-3.5"
+                  >
+                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                      <input
+                        ref={docInputRef}
+                        type="file"
+                        aria-label="Choose collaboration document"
+                        accept=".pdf,.doc,.docx,.ppt,.pptx,.txt,.png,.jpg,.jpeg"
+                        disabled={isUploadingDoc}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] ?? null;
+                          setSelectedDocFile(file);
+                          if (file) {
+                            setDocUploadError(validateUploadFile(file, 'general'));
+                          } else {
+                            setDocUploadError(null);
+                          }
+                        }}
+                        className="block flex-1 text-xs text-[var(--color-text-secondary)] file:mr-3 file:rounded-full file:border-0 file:bg-[var(--color-secondary-container)] file:px-3.5 file:py-1.5 file:text-xs file:font-semibold file:text-[var(--color-on-secondary-container)] hover:file:bg-[var(--color-secondary)] cursor-pointer"
+                      />
+                      <button
+                        type="submit"
+                        disabled={
+                          isUploadingDoc ||
+                          !selectedDocFile ||
+                          Boolean(docUploadError && selectedDocFile)
+                        }
+                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-[var(--color-on-primary)] transition-colors hover:bg-[var(--color-primary-hover)] disabled:cursor-not-allowed disabled:opacity-55 cursor-pointer"
+                      >
+                        {isUploadingDoc ? (
+                          <Loader2
+                            className="h-3.5 w-3.5 animate-spin"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                          {isUploadingDoc
+                            ? docUploadProgress?.label ?? 'Uploading...'
+                            : 'Upload document'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] text-[var(--color-text-muted)]">
+                      Allowed: .pdf, .doc, .docx, .ppt, .pptx, .txt, .png, .jpg (max 25 MB).
+                    </p>
+
+                    {isUploadingDoc && docUploadProgress && (
+                      <div className="space-y-1.5 rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-bg-surface)] p-3">
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                          <span className="text-[var(--color-text-primary)]">
+                            {docUploadProgress.label}
+                          </span>
+                          <span className="font-mono-meta tabular-nums text-[var(--color-info)]">
+                            {docUploadProgress.percent}%
+                          </span>
+                        </div>
+                        <div
+                          role="progressbar"
+                          aria-label={docUploadProgress.label}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={docUploadProgress.percent}
+                          className="h-2 w-full overflow-hidden rounded-full bg-[var(--color-surface-container)]"
+                        >
+                          <div
+                            className="h-full rounded-full bg-[var(--color-primary)] transition-all duration-150 ease-out"
+                            style={{ width: `${docUploadProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {docUploadError && (
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-[var(--radius-input)] border border-[var(--color-error)]/30 bg-[var(--color-error-container)] px-3 py-2 text-xs font-medium text-[var(--color-on-error-container)]"
+                      >
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{docUploadError}</span>
+                      </div>
+                    )}
+                  </form>
+                ) : (
+                  <p className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--color-text-muted)]">
+                    Uploads are only enabled for Active or Paused collaborations. Existing shared documents remain downloadable below.
+                  </p>
+                )}
+
+                {docsError && (
+                  <div
+                    role="alert"
+                    className="flex items-start justify-between gap-2 rounded-[var(--radius-input)] border border-[var(--color-error)]/30 bg-[var(--color-error-container)] px-3.5 py-2.5 text-xs font-medium text-[var(--color-on-error-container)]"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span>{docsError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadCollabDocuments(collab.id)}
+                      className="shrink-0 rounded-full border border-[var(--color-error)]/30 px-2.5 py-0.5 text-[11px] font-semibold hover:bg-[var(--color-bg-surface)]/40 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {loadingDocs ? (
+                  <div className="flex items-center gap-2 py-2 text-xs text-[var(--color-text-muted)]">
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span>Loading shared collaboration documents...</span>
+                  </div>
+                ) : collabDocs.length === 0 ? (
+                  <p className="text-xs text-[var(--color-text-muted)]">
+                    No shared documents uploaded to this collaboration yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {collabDocs.map((doc) => {
+                      const isDownloading = downloadingDocId === doc.id;
+                      const isUploader = Boolean(
+                        doc.uploadedBy && doc.uploadedBy === currentUserId
+                      );
+                      const uploadedDate = (
+                        doc.uploadTimestamp ??
+                        doc.createdAt ??
+                        ''
+                      ).slice(0, 10);
+                      const uploaderLabel = isUploader
+                        ? 'You'
+                        : doc.uploadedByName || collab.peerDisplayName;
+
+                      return (
+                        <div
+                          key={doc.id}
+                          className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-bg-surface)] p-3.5 shadow-[var(--shadow-xs)] sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="flex min-w-0 items-start gap-3">
+                            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)]">
+                              <FileText
+                                className="h-4 w-4"
+                                aria-hidden="true"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-[var(--color-text-primary)]">
+                                {doc.originalFilename}
+                              </p>
+                              <p className="mt-0.5 text-xs text-[var(--color-text-muted)] tabular-nums">
+                                {doc.fileSizeLabel || `${doc.fileSizeBytes} B`}
+                                {uploaderLabel ? ` · Uploaded by ${uploaderLabel}` : ''}
+                                {uploadedDate ? ` · ${uploadedDate}` : ''}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isDownloading}
+                              onClick={() => void handleDownloadCollabDoc(doc)}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-primary-container)] disabled:opacity-60 cursor-pointer"
+                            >
+                              {isDownloading ? (
+                                <Loader2
+                                  className="h-3.5 w-3.5 animate-spin"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Download
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span>
+                                {isDownloading ? 'Opening...' : 'Download'}
+                              </span>
+                            </button>
+
+                            {isUploader && (
+                              <button
+                                type="button"
+                                disabled={isDeletingDoc}
+                                onClick={() => setDeleteDocTarget(doc)}
+                                aria-label={`Delete ${doc.originalFilename}`}
+                                className="inline-flex items-center gap-1 rounded-full border border-[var(--color-error)]/30 bg-[var(--color-error-container)]/75 px-3 py-1.5 text-xs font-semibold text-[var(--color-on-error-container)] hover:bg-[var(--color-error-container)] disabled:opacity-60 cursor-pointer"
+                              >
+                                <Trash2
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Post-Collaboration Feedback Section */}
             {(collab.status === 'Completed' || detail.feedback.length > 0) && (
               <section className="space-y-4 border-t border-[var(--color-border)] pt-5">
@@ -1208,6 +1701,25 @@ export function CollaborationDetailModal({
         title="Cancel this study session?"
         message={`"${confirmCancelSession?.title ?? 'This session'}" will be marked as cancelled and your study partner will be notified.`}
         confirmLabel="Cancel Session"
+        variant="danger"
+      />
+
+      {/* Confirm Collaboration Document Deletion */}
+      <ConfirmDialog
+        isOpen={Boolean(deleteDocTarget)}
+        onClose={() => {
+          if (!isDeletingDoc) setDeleteDocTarget(null);
+        }}
+        onConfirm={() => {
+          void handleConfirmDeleteCollabDoc();
+        }}
+        title="Delete shared document?"
+        message={
+          deleteDocTarget
+            ? `Permanently delete "${deleteDocTarget.originalFilename}" from this collaboration and S3?`
+            : ''
+        }
+        confirmLabel={isDeletingDoc ? 'Deleting...' : 'Delete Document'}
         variant="danger"
       />
     </>

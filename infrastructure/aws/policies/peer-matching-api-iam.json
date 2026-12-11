@@ -11,6 +11,26 @@
       "Resource": [
         "arn:aws:logs:us-east-1:<AWS_ACCOUNT_ID>:log-group:/aws/lambda/edudrishti-<APP_ENV>-peer-matching-api:log-stream:*"
       ]
+    },
+    {
+      "Sid": "ReadScopedNeonDatabaseSecretOptional",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue"
+      ],
+      "Resource": [
+        "arn:aws:secretsmanager:us-east-1:<AWS_ACCOUNT_ID>:secret:edudrishti/<APP_ENV>/neon-database-url-<SECRET_ID>"
+      ]
+    },
+    {
+      "Sid": "DecryptWithScopedKmsKeyOptional",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt"
+      ],
+      "Resource": [
+        "arn:aws:kms:us-east-1:<AWS_ACCOUNT_ID>:key/<KMS_KEY_ID>"
+      ]
     }
   ]
 }

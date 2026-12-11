@@ -8,6 +8,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { env } from '../config/env';
 import { BadRequestError, ServiceUnavailableError, ValidationError } from '../utils/errors';
 import { logger } from '../utils/logger';
@@ -17,19 +18,28 @@ export type FileCategory =
   | 'pyqs'
   | 'study-resources'
   | 'notes-pool'
-  | 'group-attachments';
+  | 'group-attachments'
+  | 'collaborations';
 
 export type DbDocumentCategory =
   | 'PYQ'
   | 'STUDY_RESOURCE'
   | 'NOTES_POOL'
-  | 'GROUP_FILE';
+  | 'GROUP_FILE'
+  | 'COLLAB_FILE';
+
+export type AccessScope =
+  | 'PUBLIC'
+  | 'GROUP_ONLY'
+  | 'COLLABORATION_ONLY'
+  | 'PRIVATE';
 
 export const CATEGORY_PREFIX_MAP: Record<FileCategory, string> = {
   pyqs: 'pyqs/',
   'study-resources': 'study-resources/',
   'notes-pool': 'notes-pool/',
   'group-attachments': 'group-attachments/',
+  collaborations: 'collaborations/',
 };
 
 export const CATEGORY_DB_MAP: Record<FileCategory, DbDocumentCategory> = {
@@ -37,6 +47,31 @@ export const CATEGORY_DB_MAP: Record<FileCategory, DbDocumentCategory> = {
   'study-resources': 'STUDY_RESOURCE',
   'notes-pool': 'NOTES_POOL',
   'group-attachments': 'GROUP_FILE',
+  collaborations: 'COLLAB_FILE',
+};
+
+export function resolveAccessScopeForCategory(
+  category: FileCategory | DbDocumentCategory
+): AccessScope {
+  if (category === 'group-attachments' || category === 'GROUP_FILE') {
+    return 'GROUP_ONLY';
+  }
+  if (category === 'collaborations' || category === 'COLLAB_FILE') {
+    return 'COLLABORATION_ONLY';
+  }
+  return 'PUBLIC';
+}
+
+const EXTENSION_MIME_MAP: Record<string, readonly string[]> = {
+  '.pdf': ['application/pdf'],
+  '.doc': ['application/msword'],
+  '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  '.ppt': ['application/vnd.ms-powerpoint'],
+  '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  '.txt': ['text/plain'],
+  '.png': ['image/png'],
+  '.jpg': ['image/jpeg'],
+  '.jpeg': ['image/jpeg'],
 };
 
 const GENERAL_ALLOWED_MIME_TYPES = new Set<string>([
@@ -112,6 +147,25 @@ function assertS3Configured(): void {
   }
 }
 
+export function assertSafeFileName(fileName: string): string {
+  const trimmed = fileName.trim();
+  if (!trimmed) {
+    throw new ValidationError(
+      'fileName is required.',
+      { field: 'fileName' },
+      'INVALID_FILE_NAME'
+    );
+  }
+  if (/\0|[\/\\]|\.\./.test(trimmed)) {
+    throw new ValidationError(
+      'fileName must not contain path traversal sequences, slashes, or null bytes.',
+      { field: 'fileName' },
+      'INVALID_FILE_NAME'
+    );
+  }
+  return trimmed;
+}
+
 export function sanitizeFileName(fileName: string): string {
   const cleaned = fileName
     .trim()
@@ -124,6 +178,21 @@ export function sanitizeFileName(fileName: string): string {
 
 export function normalizeMimeType(contentType: string): string {
   return contentType.split(';')[0].trim().toLowerCase();
+}
+
+export function validateFileExtensionAndMime(
+  fileName: string,
+  normalizedContentType: string
+): void {
+  const safeName = assertSafeFileName(fileName);
+  const ext = path.posix.extname(safeName).toLowerCase();
+  const allowedMimesForExt = ext ? EXTENSION_MIME_MAP[ext] : undefined;
+  if (!allowedMimesForExt || !allowedMimesForExt.includes(normalizedContentType)) {
+    throw new BadRequestError(
+      `File extension '${ext || '(none)'}' is inconsistent with content type '${normalizedContentType}'.`,
+      'EXTENSION_MIME_MISMATCH'
+    );
+  }
 }
 
 export function isAllowedMimeTypeForCategory(
@@ -140,6 +209,7 @@ export function isAllowedMimeTypeForCategory(
 
 export function validateFileUploadConstraints(params: {
   category: FileCategory;
+  fileName?: string;
   contentType: string;
   fileSizeBytes?: number;
 }): { normalizedContentType: string } {
@@ -155,6 +225,11 @@ export function validateFileUploadConstraints(params: {
       `Unsupported MIME type '${params.contentType}' for '${params.category}'. Allowed types: ${allowedList}.`,
       'UNSUPPORTED_FILE_TYPE'
     );
+  }
+
+  if (params.fileName !== undefined) {
+    assertSafeFileName(params.fileName);
+    validateFileExtensionAndMime(params.fileName, normalizedContentType);
   }
 
   if (
@@ -178,7 +253,9 @@ export function buildObjectKey(params: {
   academicYear?: string;
   branch?: string;
   groupId?: string;
+  collaborationId?: string;
 }): string {
+  assertSafeFileName(params.fileName);
   const safeName = sanitizeFileName(params.fileName);
 
   if (params.category === 'group-attachments') {
@@ -193,6 +270,20 @@ export function buildObjectKey(params: {
       );
     }
     return `group-attachments/${safeGroupId}/${randomUUID()}-${safeName}`;
+  }
+
+  if (params.category === 'collaborations') {
+    const safeCollabId = params.collaborationId
+      ?.trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 80);
+    if (!safeCollabId) {
+      throw new ValidationError(
+        'collaborationId is required when category is collaborations.',
+        { field: 'collaborationId' }
+      );
+    }
+    return `collaborations/${safeCollabId}/${randomUUID()}-${safeName}`;
   }
 
   const prefix = CATEGORY_PREFIX_MAP[params.category];
@@ -224,6 +315,7 @@ export async function createPresignedUploadUrl(params: {
   academicYear?: string;
   branch?: string;
   groupId?: string;
+  collaborationId?: string;
   objectKey?: string;
 }): Promise<{
   uploadUrl: string;
@@ -235,19 +327,20 @@ export async function createPresignedUploadUrl(params: {
   assertS3Configured();
   const { normalizedContentType } = validateFileUploadConstraints({
     category: params.category,
+    fileName: params.fileName,
     contentType: params.contentType,
     fileSizeBytes: params.fileSizeBytes,
   });
 
-  const objectKey =
-    params.objectKey ||
-    buildObjectKey({
-      category: params.category,
-      fileName: params.fileName,
-      academicYear: params.academicYear,
-      branch: params.branch,
-      groupId: params.groupId,
-    });
+  // Always generate a server-controlled UUID objectKey; never trust client-supplied raw objectKey.
+  const objectKey = buildObjectKey({
+    category: params.category,
+    fileName: params.fileName,
+    academicYear: params.academicYear,
+    branch: params.branch,
+    groupId: params.groupId,
+    collaborationId: params.collaborationId,
+  });
 
   const command = new PutObjectCommand({
     Bucket: env.AWS_S3_BUCKET,

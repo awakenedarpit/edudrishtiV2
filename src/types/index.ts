@@ -160,7 +160,14 @@ export type FileUploadCategory =
   | 'pyqs'
   | 'study-resources'
   | 'notes-pool'
-  | 'group-attachments';
+  | 'group-attachments'
+  | 'collaborations';
+
+export type DocumentAccessScope =
+  | 'PUBLIC'
+  | 'GROUP_ONLY'
+  | 'COLLABORATION_ONLY'
+  | 'PRIVATE';
 
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 
@@ -194,6 +201,9 @@ export interface DocumentRecord {
   subjectCode?: string;
   examType?: string;
   groupId?: string;
+  collaborationId?: string;
+  visibility?: DocumentAccessScope;
+  accessScope?: DocumentAccessScope;
   checksumSha256?: string;
   etag?: string;
   verifiedAt?: string;
@@ -205,6 +215,9 @@ export interface DocumentRecord {
 export interface ListFilesQuery {
   category?: FileUploadCategory | string;
   groupId?: string;
+  collaborationId?: string;
+  visibility?: DocumentAccessScope;
+  accessScope?: DocumentAccessScope;
   branch?: string;
   semester?: number;
   academicYear?: string;
@@ -459,6 +472,9 @@ export interface PresignFileUploadPayload {
   subjectCode?: string;
   examType?: ExamType;
   groupId?: string;
+  collaborationId?: string;
+  visibility?: DocumentAccessScope;
+  accessScope?: DocumentAccessScope;
 }
 
 export interface PresignFileUploadResponse {
@@ -492,6 +508,9 @@ export interface ConfirmUploadPayload {
   subjectCode?: string;
   tags?: string[];
   groupId?: string;
+  collaborationId?: string;
+  visibility?: DocumentAccessScope;
+  accessScope?: DocumentAccessScope;
 }
 
 export interface PresignedDownloadResponse {

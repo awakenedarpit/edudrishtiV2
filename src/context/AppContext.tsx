@@ -50,6 +50,7 @@ import {
   resolveUploadContentType,
   setTokenRefreshHandler,
   uploadFileToPresignedUrl,
+  validateUploadFile,
 } from '../services/apiClient';
 import * as cognitoAuth from '../services/cognitoAuth';
 import type {
@@ -266,6 +267,20 @@ export interface AppContextValue {
     fileName?: string
   ) => Promise<{ url: string; fileName: string }>;
   deleteGroupAttachment: (groupId: string, documentId: string) => Promise<void>;
+  listCollaborationDocuments: (collaborationId: string) => Promise<DocumentRecord[]>;
+  uploadCollaborationDocument: (
+    collaborationId: string,
+    file: File,
+    onProgress?: (progress: UploadProgressState) => void
+  ) => Promise<DocumentRecord>;
+  getCollaborationDocumentDownloadUrl: (
+    documentId: string,
+    fileName?: string
+  ) => Promise<{ url: string; fileName: string }>;
+  deleteCollaborationDocument: (
+    documentId: string,
+    collaborationId?: string
+  ) => Promise<void>;
 
   // Audit Logs
   auditLogs: AuditLogItem[];
@@ -665,6 +680,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // In-memory sandbox file URLs and group attachments for locally uploaded files during sandbox sessions
   const sandboxFileUrlRef = useRef<Map<string, string>>(new Map());
   const sandboxGroupAttachmentsRef = useRef<Record<string, DocumentRecord[]>>({});
+  const sandboxCollaborationDocumentsRef = useRef<Record<string, DocumentRecord[]>>({});
 
   // Refs for group/user/notification state so callbacks & pollers stay current
   const groupsRef = useRef(groups);
@@ -3654,6 +3670,187 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [addToast, isSandboxMode]
   );
 
+  const listCollaborationDocuments = useCallback(
+    async (collaborationId: string): Promise<DocumentRecord[]> => {
+      const trimmedId = collaborationId.trim();
+      if (!trimmedId) {
+        return [];
+      }
+      if (!isSandboxMode) {
+        const res = await apiClient.listFiles({
+          category: 'collaborations',
+          collaborationId: trimmedId,
+          page: 1,
+          limit: 50,
+        });
+        return res.items;
+      }
+      return sandboxCollaborationDocumentsRef.current[trimmedId] ?? [];
+    },
+    [isSandboxMode]
+  );
+
+  const uploadCollaborationDocument = useCallback(
+    async (
+      collaborationId: string,
+      file: File,
+      onProgress?: (progress: UploadProgressState) => void
+    ): Promise<DocumentRecord> => {
+      const trimmedId = collaborationId.trim();
+      if (!trimmedId) {
+        throw new Error('Collaboration ID is required to upload a document.');
+      }
+
+      const validationError = validateUploadFile(file, 'general');
+      if (validationError) {
+        throw new Error(validationError);
+      }
+
+      if (!isSandboxMode) {
+        const { presign, confirmed, checksumSha256 } =
+          await executeThreeStepS3Upload(
+            file,
+            {
+              category: 'collaborations',
+              collaborationId: trimmedId,
+              visibility: 'COLLABORATION_ONLY',
+              accessScope: 'COLLABORATION_ONLY',
+            },
+            {
+              category: 'collaborations',
+              collaborationId: trimmedId,
+              visibility: 'COLLABORATION_ONLY',
+              accessScope: 'COLLABORATION_ONLY',
+            },
+            onProgress
+          );
+
+        const nowIso = new Date().toISOString();
+        const doc: DocumentRecord = confirmed.document ?? {
+          id: presign.documentId || `doc-${Date.now()}`,
+          documentId: presign.documentId || undefined,
+          originalFilename: file.name,
+          objectKey: presign.objectKey,
+          s3Key: presign.s3Key,
+          bucketName: presign.bucketName,
+          fileSizeBytes: file.size,
+          fileSizeLabel: formatBytesLabel(file.size),
+          mimeType: resolveUploadContentType(file),
+          uploadedBy: currentUser.id,
+          uploadedByName: currentUser.name,
+          category: 'COLLAB_FILE',
+          approvalStatus: 'APPROVED',
+          collaborationId: trimmedId,
+          visibility: 'COLLABORATION_ONLY',
+          accessScope: 'COLLABORATION_ONLY',
+          checksumSha256,
+          uploadTimestamp: nowIso,
+          createdAt: nowIso,
+        };
+        addToast(`Uploaded "${doc.originalFilename}" to collaboration.`, 'success');
+        return doc;
+      }
+
+      onProgress?.({
+        phase: 'presigning',
+        percent: 0,
+        label: 'Requesting presigned URL...',
+      });
+      onProgress?.({
+        phase: 'uploading',
+        percent: 100,
+        label: 'Uploading to S3 (100%)',
+      });
+      onProgress?.({
+        phase: 'confirming',
+        percent: 100,
+        label: 'Verifying & saving metadata...',
+      });
+
+      const id = `doc-collab-${Date.now()}`;
+      sandboxFileUrlRef.current.set(id, URL.createObjectURL(file));
+      const nowIso = new Date().toISOString();
+      const doc: DocumentRecord = {
+        id,
+        documentId: id,
+        originalFilename: file.name,
+        objectKey: `collaborations/${trimmedId}/${file.name}`,
+        s3Key: `collaborations/${trimmedId}/${file.name}`,
+        bucketName: 'sandbox-local',
+        fileSizeBytes: file.size,
+        fileSizeLabel: formatBytesLabel(file.size),
+        mimeType: resolveUploadContentType(file),
+        uploadedBy: currentUser.id,
+        uploadedByName: currentUser.name,
+        category: 'COLLAB_FILE',
+        approvalStatus: 'APPROVED',
+        collaborationId: trimmedId,
+        visibility: 'COLLABORATION_ONLY',
+        accessScope: 'COLLABORATION_ONLY',
+        uploadTimestamp: nowIso,
+        createdAt: nowIso,
+      };
+      const existing = sandboxCollaborationDocumentsRef.current[trimmedId] ?? [];
+      sandboxCollaborationDocumentsRef.current[trimmedId] = [doc, ...existing];
+      addToast(`Uploaded "${doc.originalFilename}" to collaboration.`, 'success');
+      return doc;
+    },
+    [
+      addToast,
+      currentUser.id,
+      currentUser.name,
+      executeThreeStepS3Upload,
+      isSandboxMode,
+    ]
+  );
+
+  const getCollaborationDocumentDownloadUrl = useCallback(
+    async (
+      documentId: string,
+      fileName = 'collaboration-document'
+    ): Promise<{ url: string; fileName: string }> => {
+      if (!isSandboxMode) {
+        const res = await apiClient.getFileDownloadUrl(documentId);
+        return {
+          url: res.downloadUrl,
+          fileName: res.fileName ?? fileName,
+        };
+      }
+      const existingUrl = sandboxFileUrlRef.current.get(documentId);
+      if (existingUrl) {
+        return { url: existingUrl, fileName };
+      }
+      const generated = createSandboxDocumentBlobUrl(
+        fileName,
+        'Collaboration Document (Local Sandbox)',
+        `collaborations/${documentId}/${fileName}`
+      );
+      sandboxFileUrlRef.current.set(documentId, generated);
+      return { url: generated, fileName };
+    },
+    [isSandboxMode]
+  );
+
+  const deleteCollaborationDocument = useCallback(
+    async (documentId: string, collaborationId?: string): Promise<void> => {
+      if (!isSandboxMode) {
+        await apiClient.deleteFile(documentId);
+      } else if (collaborationId) {
+        sandboxCollaborationDocumentsRef.current[collaborationId] = (
+          sandboxCollaborationDocumentsRef.current[collaborationId] ?? []
+        ).filter((doc) => doc.id !== documentId);
+      } else {
+        for (const key of Object.keys(sandboxCollaborationDocumentsRef.current)) {
+          sandboxCollaborationDocumentsRef.current[key] = (
+            sandboxCollaborationDocumentsRef.current[key] ?? []
+          ).filter((doc) => doc.id !== documentId);
+        }
+      }
+      addToast('Collaboration document deleted.', 'info');
+    },
+    [addToast, isSandboxMode]
+  );
+
   // Connections & Matches
   const connectWithStudent = useCallback(
     (studentId: string) => {
@@ -4908,6 +5105,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       uploadGroupAttachment,
       getGroupAttachmentAccessUrl,
       deleteGroupAttachment,
+      listCollaborationDocuments,
+      uploadCollaborationDocument,
+      getCollaborationDocumentDownloadUrl,
+      deleteCollaborationDocument,
       auditLogs,
       students,
       connectedStudentIds,
@@ -5035,6 +5236,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       uploadGroupAttachment,
       getGroupAttachmentAccessUrl,
       deleteGroupAttachment,
+      listCollaborationDocuments,
+      uploadCollaborationDocument,
+      getCollaborationDocumentDownloadUrl,
+      deleteCollaborationDocument,
       auditLogs,
       students,
       connectedStudentIds,

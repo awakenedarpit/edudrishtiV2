@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { env } from '../config/env';
 import { query, withTransaction } from '../db/pool';
 import type { AuthenticatedUser } from '../middleware/auth';
 import {
@@ -9,8 +10,15 @@ import {
   isPgError,
   NotFoundError,
 } from '../utils/errors';
-import { createNotification, toIsoString } from './common';
+import { logger } from '../utils/logger';
+import { createNotification, toIsoString, writeAuditLog } from './common';
+import {
+  mapDocumentRow,
+  type DocumentDto,
+  type RawDocumentRow,
+} from './filesService';
 import type { AvailabilitySlotInput } from './matchingEngine';
+import { deleteS3ObjectsBatch, isS3Configured } from './s3Service';
 
 export type CollaborationStatus = 'Active' | 'Paused' | 'Completed' | 'Cancelled';
 export type CollaborationSessionStatus =
@@ -669,12 +677,159 @@ const VALID_COLLAB_TRANSITIONS: Record<CollaborationStatus, ReadonlySet<Collabor
   Cancelled: new Set(),
 };
 
+async function cleanupS3ObjectsByBucket(
+  objects: Array<{ object_key: string; bucket_name: string }>,
+  collaborationId: string
+): Promise<void> {
+  if (objects.length === 0 || !isS3Configured()) {
+    return;
+  }
+
+  const keysByBucket = new Map<string, string[]>();
+  for (const obj of objects) {
+    const bucket = obj.bucket_name || env.AWS_S3_BUCKET;
+    const list = keysByBucket.get(bucket) ?? [];
+    list.push(obj.object_key);
+    keysByBucket.set(bucket, list);
+  }
+
+  for (const [bucketName, objectKeys] of keysByBucket.entries()) {
+    try {
+      await deleteS3ObjectsBatch({ objectKeys, bucketName });
+    } catch (err) {
+      logger.warn(
+        'COLLAB_S3_CLEANUP_FAILED',
+        'Best-effort S3 cleanup failed for collaboration',
+        {
+          meta: {
+            collaborationId,
+            bucketName,
+            count: objectKeys.length,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }
+      );
+    }
+  }
+}
+
+export async function listCollaborationFiles(
+  actor: AuthenticatedUser,
+  collaborationId: string
+): Promise<DocumentDto[]> {
+  const collabRes = await query<RawCollaborationRow>(
+    'SELECT id, requester_id, candidate_id, status FROM peer_collaborations WHERE id = $1 LIMIT 1',
+    [collaborationId]
+  );
+  const collab = collabRes.rows[0];
+  if (!collab) {
+    throw new NotFoundError('Collaboration not found.', 'COLLABORATION_NOT_FOUND');
+  }
+  assertParticipant(collab, actor.id);
+
+  if (collab.status === 'Cancelled') {
+    throw new ForbiddenError(
+      'Cannot access files of a cancelled collaboration.',
+      'COLLABORATION_CANCELLED'
+    );
+  }
+
+  const docsRes = await query<RawDocumentRow>(
+    `SELECT d.*, u.name AS uploaded_by_name
+     FROM documents d
+     LEFT JOIN users u ON u.id = d.uploaded_by
+     WHERE d.collaboration_id = $1
+       AND d.category = 'COLLAB_FILE'
+       AND d.upload_status = 'CONFIRMED'
+       AND (d.approval_status = 'APPROVED' OR (d.approval_status = 'PENDING' AND d.uploaded_by = $2))
+     ORDER BY d.created_at DESC`,
+    [collaborationId, actor.id]
+  );
+
+  return docsRes.rows.map(mapDocumentRow);
+}
+
+export async function deleteCollaboration(
+  actor: AuthenticatedUser,
+  collaborationId: string
+): Promise<{ deleted: true; id: string; cleanedFileCount: number }> {
+  const { s3ObjectsToDelete, cleanedFileCount } = await withTransaction(
+    async (client) => {
+      const lockRes = await client.query<RawCollaborationRow>(
+        'SELECT * FROM peer_collaborations WHERE id = $1 FOR UPDATE',
+        [collaborationId]
+      );
+      const existing = lockRes.rows[0];
+      if (!existing) {
+        throw new NotFoundError('Collaboration not found.', 'COLLABORATION_NOT_FOUND');
+      }
+      if (actor.role !== 'SUPER_ADMIN') {
+        assertParticipant(existing, actor.id);
+      }
+
+      const docsRes = await client.query<{
+        object_key: string;
+        bucket_name: string;
+      }>(
+        `SELECT object_key, bucket_name
+         FROM documents
+         WHERE collaboration_id = $1 AND category = 'COLLAB_FILE'`,
+        [collaborationId]
+      );
+
+      const intentsRes = await client.query<{
+        object_key: string;
+        bucket_name: string;
+      }>(
+        `SELECT object_key, bucket_name
+         FROM pending_upload_intents
+         WHERE collaboration_id = $1`,
+        [collaborationId]
+      );
+
+      await client.query(
+        `DELETE FROM documents
+         WHERE collaboration_id = $1 AND category = 'COLLAB_FILE'`,
+        [collaborationId]
+      );
+
+      await client.query('DELETE FROM peer_collaborations WHERE id = $1', [
+        collaborationId,
+      ]);
+
+      await writeAuditLog(
+        {
+          actorId: actor.id,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: `Deleted collaboration ${collaborationId}`,
+          target: collaborationId,
+          category: 'collaboration',
+          metadata: {
+            cleanedFileCount: docsRes.rows.length,
+          },
+        },
+        client
+      );
+
+      return {
+        s3ObjectsToDelete: [...docsRes.rows, ...intentsRes.rows],
+        cleanedFileCount: docsRes.rows.length,
+      };
+    }
+  );
+
+  await cleanupS3ObjectsByBucket(s3ObjectsToDelete, collaborationId);
+
+  return { deleted: true, id: collaborationId, cleanedFileCount };
+}
+
 export async function updateCollaborationStatus(
   actor: AuthenticatedUser,
   collaborationId: string,
   nextStatus: CollaborationStatus
 ): Promise<PeerCollaborationDto> {
-  await withTransaction(async (client) => {
+  const cancelledPendingObjects = await withTransaction(async (client) => {
     const lockRes = await client.query<RawCollaborationRow>(
       `SELECT * FROM peer_collaborations WHERE id = $1 FOR UPDATE`,
       [collaborationId]
@@ -721,8 +876,24 @@ export async function updateCollaborationStatus(
            AND status IN ('Proposed', 'Confirmed', 'Reschedule Requested')`,
         [collaborationId, actor.id]
       );
+
+      const expiredIntentsRes = await client.query<{
+        object_key: string;
+        bucket_name: string;
+      }>(
+        `UPDATE pending_upload_intents
+         SET status = 'EXPIRED'
+         WHERE collaboration_id = $1 AND status = 'PENDING'
+         RETURNING object_key, bucket_name`,
+        [collaborationId]
+      );
+      return expiredIntentsRes.rows;
     }
+
+    return [];
   });
+
+  await cleanupS3ObjectsByBucket(cancelledPendingObjects, collaborationId);
 
   const detail = await getCollaborationDetail(actor, collaborationId);
   return detail.collaboration;

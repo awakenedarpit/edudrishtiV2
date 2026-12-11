@@ -1,6 +1,8 @@
 {
   "schemaVersion": "1.0.0",
-  "phase": "phase-2",
+  "phase": "phase-3",
+  "databaseBackend": "external-neon-postgresql",
+  "sharedDatabaseSecretsPolicyFile": "infrastructure/aws/policies/database-secrets-iam.json",
   "runtime": "nodejs22.x",
   "architecture": "arm64",
   "codeUri": "../../backend",
@@ -37,9 +39,37 @@
         "notes": "Mapped to 'development' for AppEnv=development and 'production' for staging/production."
       },
       "DATABASE_URL": {
-        "required": true,
+        "required": false,
         "sensitive": true,
-        "notes": "Pooled PostgreSQL connection URI passed via NoEcho CloudFormation parameter."
+        "notes": "Development / Render-compatible fallback PostgreSQL connection URI passed via NoEcho CloudFormation parameter when DATABASE_SECRET_ARN is empty."
+      },
+      "DATABASE_SECRET_ARN": {
+        "required": false,
+        "sensitive": false,
+        "default": "",
+        "notes": "Optional AWS Secrets Manager secret ARN holding the external Neon DATABASE_URL in production."
+      },
+      "DATABASE_SSL": {
+        "required": true,
+        "default": "verify-full",
+        "allowedValues": ["verify-full", "require", "verify-ca", "disable"],
+        "notes": "TLS verification mode for external Neon PostgreSQL connections."
+      },
+      "DATABASE_POOL_MODE": {
+        "required": true,
+        "default": "pooled",
+        "allowedValues": ["pooled", "direct"],
+        "notes": "External Neon PostgreSQL connection mode (pooled or direct)."
+      },
+      "DATABASE_CONNECTION_TIMEOUT": {
+        "required": true,
+        "default": "20000",
+        "notes": "PostgreSQL connection timeout in milliseconds."
+      },
+      "DATABASE_STATEMENT_TIMEOUT": {
+        "required": true,
+        "default": "15000",
+        "notes": "PostgreSQL statement execution timeout in milliseconds."
       },
       "DB_POOL_MAX": {
         "required": false,
@@ -77,7 +107,7 @@
       "AcademicsVaultFunction": {
         "AWS_S3_BUCKET": {
           "required": true,
-          "notes": "Existing private S3 documents vault bucket name from DocumentsBucketName parameter."
+          "notes": "Existing private S3 documents vault bucket name from DocumentsBucketName parameter (edudrishti-dev-documents-267191325747-us-east-1-an in dev; 5 prefixes: pyqs/*, study-resources/*, notes-pool/*, group-attachments/*, collaborations/*)."
         }
       }
     }
@@ -176,8 +206,8 @@
       ]
     }
   ],
-  "phase3Deferred": [
-    "Aurora PostgreSQL Serverless v2 + RDS Proxy + Secrets Manager rotation",
+  "excludedResources": [
+    "Aurora PostgreSQL Serverless v2 + RDS Proxy",
     "EventBridge (edudrishti-bus) + SQS (edudrishti-matching-queue/dlq) + peer-matching-worker-fn",
     "EventBridge Scheduler + maintenance-expiry-fn",
     "SNS/SES email dispatch"

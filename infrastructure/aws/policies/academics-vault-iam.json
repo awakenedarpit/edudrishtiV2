@@ -27,7 +27,8 @@
             "pyqs/*",
             "study-resources/*",
             "notes-pool/*",
-            "group-attachments/*"
+            "group-attachments/*",
+            "collaborations/*"
           ]
         }
       }
@@ -46,7 +47,28 @@
         "arn:aws:s3:::<DOCUMENTS_BUCKET_NAME>/pyqs/*",
         "arn:aws:s3:::<DOCUMENTS_BUCKET_NAME>/study-resources/*",
         "arn:aws:s3:::<DOCUMENTS_BUCKET_NAME>/notes-pool/*",
-        "arn:aws:s3:::<DOCUMENTS_BUCKET_NAME>/group-attachments/*"
+        "arn:aws:s3:::<DOCUMENTS_BUCKET_NAME>/group-attachments/*",
+        "arn:aws:s3:::<DOCUMENTS_BUCKET_NAME>/collaborations/*"
+      ]
+    },
+    {
+      "Sid": "ReadScopedNeonDatabaseSecretOptional",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue"
+      ],
+      "Resource": [
+        "arn:aws:secretsmanager:us-east-1:<AWS_ACCOUNT_ID>:secret:edudrishti/<APP_ENV>/neon-database-url-<SECRET_ID>"
+      ]
+    },
+    {
+      "Sid": "DecryptWithScopedKmsKeyOptional",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt"
+      ],
+      "Resource": [
+        "arn:aws:kms:us-east-1:<AWS_ACCOUNT_ID>:key/<KMS_KEY_ID>"
       ]
     }
   ]

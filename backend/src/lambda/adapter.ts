@@ -8,6 +8,9 @@ import type {
   Context,
 } from 'aws-lambda';
 import type { Express, Request as ExpressRequest } from 'express';
+import { env } from '../config/env';
+import { ensurePoolInitialized } from '../db/pool';
+import { AppError } from '../utils/errors';
 
 export interface LambdaStructuredResultV2 extends APIGatewayProxyStructuredResultV2 {
   statusCode: number;
@@ -109,6 +112,39 @@ export function createLambdaHandler(app: Express): APIGatewayProxyHandlerV2 {
   ): Promise<LambdaStructuredResultV2> => {
     if (context) {
       context.callbackWaitsForEmptyEventLoop = false;
+    }
+
+    const method = (event.requestContext?.http?.method || 'GET').toUpperCase();
+    const rawPath = event.rawPath || event.requestContext?.http?.path || '/';
+    const isHealthRoute = rawPath === '/health' || rawPath === '/api/v1/health';
+
+    if (
+      env.DATABASE_SECRET_ARN &&
+      !env.DATABASE_URL &&
+      method !== 'OPTIONS' &&
+      !isHealthRoute
+    ) {
+      try {
+        await ensurePoolInitialized();
+      } catch (err) {
+        const statusCode = err instanceof AppError ? err.statusCode : 503;
+        const code = err instanceof AppError ? err.code : 'DATABASE_UNAVAILABLE';
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Database initialization failed.';
+        return {
+          statusCode,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            success: false,
+            code,
+            message,
+            error: message,
+          }),
+          isBase64Encoded: false,
+        };
+      }
     }
 
     const bodyBuffer =

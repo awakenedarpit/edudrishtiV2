@@ -17,7 +17,31 @@
   },
   {
     "ParameterKey": "DatabaseUrl",
-    "ParameterValue": "REPLACE_WITH_POOLED_POSTGRES_URI"
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "DatabaseSecretArn",
+    "ParameterValue": "REPLACE_WITH_SECRETS_MANAGER_DATABASE_SECRET_ARN"
+  },
+  {
+    "ParameterKey": "DatabaseSsl",
+    "ParameterValue": "verify-full"
+  },
+  {
+    "ParameterKey": "DatabasePoolMode",
+    "ParameterValue": "pooled"
+  },
+  {
+    "ParameterKey": "DatabaseConnectionTimeout",
+    "ParameterValue": "20000"
+  },
+  {
+    "ParameterKey": "DatabaseStatementTimeout",
+    "ParameterValue": "15000"
+  },
+  {
+    "ParameterKey": "KmsKeyArn",
+    "ParameterValue": ""
   },
   {
     "ParameterKey": "DocumentsBucketName",
