@@ -42,6 +42,7 @@ import type {
   MatchRecommendation,
   NotesPoolItem,
   NotificationItem,
+  NotificationPreferences,
   NotificationType,
   OpportunityStatus,
   OpportunityType,
@@ -4278,6 +4279,113 @@ export const apiClient = {
     return {
       deleted: true,
       id: res?.id ? String(res.id) : id,
+    };
+  },
+
+  async getNotificationPreferences(
+    idToken?: string
+  ): Promise<NotificationPreferences> {
+    const res = await request<
+      Record<string, unknown> | { preferences?: Record<string, unknown> }
+    >('/notifications/preferences', {
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'preferences' in res && res.preferences
+        ? (res.preferences as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return {
+      peerMatchingEnabled:
+        typeof raw?.peerMatchingEnabled === 'boolean'
+          ? raw.peerMatchingEnabled
+          : typeof raw?.peer_matching_enabled === 'boolean'
+            ? raw.peer_matching_enabled
+            : true,
+      studyGroupsEnabled:
+        typeof raw?.studyGroupsEnabled === 'boolean'
+          ? raw.studyGroupsEnabled
+          : typeof raw?.study_groups_enabled === 'boolean'
+            ? raw.study_groups_enabled
+            : true,
+      tutoringEnabled:
+        typeof raw?.tutoringEnabled === 'boolean'
+          ? raw.tutoringEnabled
+          : typeof raw?.tutoring_enabled === 'boolean'
+            ? raw.tutoring_enabled
+            : true,
+      resourcesEnabled:
+        typeof raw?.resourcesEnabled === 'boolean'
+          ? raw.resourcesEnabled
+          : typeof raw?.resources_enabled === 'boolean'
+            ? raw.resources_enabled
+            : true,
+      emailEnabled:
+        typeof raw?.emailEnabled === 'boolean'
+          ? raw.emailEnabled
+          : typeof raw?.email_enabled === 'boolean'
+            ? raw.email_enabled
+            : true,
+      updatedAt:
+        typeof raw?.updatedAt === 'string'
+          ? raw.updatedAt
+          : typeof raw?.updated_at === 'string'
+            ? raw.updated_at
+            : undefined,
+    };
+  },
+
+  async updateNotificationPreferences(
+    payload: Partial<Omit<NotificationPreferences, 'updatedAt'>>,
+    idToken?: string
+  ): Promise<NotificationPreferences> {
+    const res = await request<
+      Record<string, unknown> | { preferences?: Record<string, unknown> }
+    >('/notifications/preferences', {
+      method: 'PATCH',
+      body: payload,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'preferences' in res && res.preferences
+        ? (res.preferences as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return {
+      peerMatchingEnabled:
+        typeof raw?.peerMatchingEnabled === 'boolean'
+          ? raw.peerMatchingEnabled
+          : typeof raw?.peer_matching_enabled === 'boolean'
+            ? raw.peer_matching_enabled
+            : true,
+      studyGroupsEnabled:
+        typeof raw?.studyGroupsEnabled === 'boolean'
+          ? raw.studyGroupsEnabled
+          : typeof raw?.study_groups_enabled === 'boolean'
+            ? raw.study_groups_enabled
+            : true,
+      tutoringEnabled:
+        typeof raw?.tutoringEnabled === 'boolean'
+          ? raw.tutoringEnabled
+          : typeof raw?.tutoring_enabled === 'boolean'
+            ? raw.tutoring_enabled
+            : true,
+      resourcesEnabled:
+        typeof raw?.resourcesEnabled === 'boolean'
+          ? raw.resourcesEnabled
+          : typeof raw?.resources_enabled === 'boolean'
+            ? raw.resources_enabled
+            : true,
+      emailEnabled:
+        typeof raw?.emailEnabled === 'boolean'
+          ? raw.emailEnabled
+          : typeof raw?.email_enabled === 'boolean'
+            ? raw.email_enabled
+            : true,
+      updatedAt:
+        typeof raw?.updatedAt === 'string'
+          ? raw.updatedAt
+          : typeof raw?.updated_at === 'string'
+            ? raw.updated_at
+            : undefined,
     };
   },
 

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -8,10 +8,13 @@ import {
   Cloud,
   Eye,
   EyeOff,
+  Info,
   KeyRound,
+  Loader2,
   LogOut,
   Moon,
   Palette,
+  RefreshCw,
   Server,
   Shield,
   Sun,
@@ -19,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useAppContext } from '../context/AppContext';
 import { ConfirmDialog, StatusBadge } from '../components/ui';
+import type { NotificationPreferences } from '../types';
 
 interface PasswordErrors {
   current?: string;
@@ -31,16 +35,26 @@ interface ToggleRowProps {
   label: string;
   description: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (next: boolean) => void;
 }
 
-function ToggleRow({ id, label, description, checked, onChange }: ToggleRowProps) {
+function ToggleRow({
+  id,
+  label,
+  description,
+  checked,
+  disabled = false,
+  onChange,
+}: ToggleRowProps) {
   return (
     <div className="flex items-start justify-between gap-4 py-3.5">
       <div>
         <label
           htmlFor={id}
-          className="text-sm font-medium text-[var(--color-text-primary)] cursor-pointer"
+          className={`text-sm font-medium text-[var(--color-text-primary)] ${
+            disabled ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
+          }`}
         >
           {label}
         </label>
@@ -53,8 +67,11 @@ function ToggleRow({ id, label, description, checked, onChange }: ToggleRowProps
         type="button"
         role="switch"
         aria-checked={checked}
+        disabled={disabled}
         onClick={() => onChange(!checked)}
-        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-[var(--color-primary-ring)] ${
+        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--color-primary-ring)] ${
+          disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+        } ${
           checked ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-border-strong)]'
         }`}
       >
@@ -85,6 +102,11 @@ export function SettingsPage() {
     awsStatus,
     currentUser,
     updateProfile,
+    notificationPreferences,
+    notificationPreferencesLoading,
+    notificationPreferencesError,
+    loadNotificationPreferences,
+    updateNotificationPreferences,
     changeMyPassword,
     logout,
     addToast,
@@ -94,6 +116,32 @@ export function SettingsPage() {
 
   const isAdmin =
     currentUser.role === 'ADMIN' || currentUser.role === 'SUPER_ADMIN';
+
+  // Phase 5 notification preferences feedback state
+  const [prefsSavingKey, setPrefsSavingKey] = useState<string | null>(null);
+  const [prefsSaved, setPrefsSaved] = useState(false);
+
+  useEffect(() => {
+    void loadNotificationPreferences().catch(() => {
+      // Error surfaced via notificationPreferencesError banner
+    });
+  }, [loadNotificationPreferences]);
+
+  const handleTogglePreference = async (
+    key: keyof Omit<NotificationPreferences, 'updatedAt'>,
+    next: boolean
+  ) => {
+    setPrefsSavingKey(key);
+    setPrefsSaved(false);
+    try {
+      await updateNotificationPreferences({ [key]: next });
+      setPrefsSaved(true);
+    } catch {
+      // Error surfaced via notificationPreferencesError banner and toast
+    } finally {
+      setPrefsSavingKey(null);
+    }
+  };
 
   // Privacy & discoverability local toggles
   const [discoverableProfile, setDiscoverableProfile] = useState(true);
@@ -347,15 +395,106 @@ export function SettingsPage() {
       </section>
 
       {/* 3. Notification & Digest + Privacy Preferences */}
-      <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-[var(--radius-card)] shadow-[var(--shadow-card)] p-5 space-y-2">
-        <div className="flex items-center gap-2 border-b border-[var(--color-border)] pb-3">
-          <Bell className="w-4 h-4 text-[var(--color-info)]" />
-          <h2 className="text-lg font-display font-bold tracking-tight text-[var(--color-text-primary)]">
-            Notifications, digest &amp; privacy
-          </h2>
+      <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-[var(--radius-card)] shadow-[var(--shadow-card)] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] pb-3">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-[var(--color-info)]" />
+            <h2 className="text-lg font-display font-bold tracking-tight text-[var(--color-text-primary)]">
+              Notifications, digest &amp; privacy
+            </h2>
+          </div>
+          {(notificationPreferencesLoading || prefsSavingKey) && (
+            <span className="inline-flex items-center gap-1.5 text-xs text-[var(--color-text-muted)]">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              {prefsSavingKey ? 'Saving...' : 'Loading...'}
+            </span>
+          )}
         </div>
 
+        <div className="flex items-start gap-2 rounded-[var(--radius-input)] border border-[var(--color-info)]/30 bg-[var(--color-surface-low)] p-3 text-xs text-[var(--color-text-secondary)]">
+          <Info className="w-4 h-4 shrink-0 text-[var(--color-info)] mt-0.5" aria-hidden="true" />
+          <span>Essential account and security notices cannot be disabled.</span>
+        </div>
+
+        {prefsSaved && !notificationPreferencesError && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-[var(--radius-input)] border border-[var(--color-tertiary)]/40 bg-[var(--color-tertiary-container)] p-3 text-xs font-medium text-[var(--color-on-tertiary-container)]"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Notification preferences saved.</span>
+          </div>
+        )}
+
+        {notificationPreferencesError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-input)] border border-[var(--color-error)]/35 bg-[var(--color-error-container)] p-3 text-xs font-medium text-[var(--color-on-error-container)]"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{notificationPreferencesError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setPrefsSaved(false);
+                void loadNotificationPreferences().catch(() => {});
+              }}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--color-error)]/35 bg-[var(--color-bg-surface)] px-3 py-1 text-[11px] font-semibold text-[var(--color-error)] hover:bg-[var(--color-error-container)] cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              Retry
+            </button>
+          </div>
+        )}
+
         <div className="divide-y divide-[var(--color-border)]">
+          <ToggleRow
+            id="toggle-pref-peer-matching"
+            label="Peer Matching notifications"
+            description="Alerts for incoming match requests, acceptances, declines, and collaboration activations."
+            checked={notificationPreferences.peerMatchingEnabled}
+            disabled={notificationPreferencesLoading || Boolean(prefsSavingKey)}
+            onChange={(next) => void handleTogglePreference('peerMatchingEnabled', next)}
+          />
+
+          <ToggleRow
+            id="toggle-pref-study-groups"
+            label="Study Group notifications"
+            description="Alerts for study group join requests, approvals, and group activity updates."
+            checked={notificationPreferences.studyGroupsEnabled}
+            disabled={notificationPreferencesLoading || Boolean(prefsSavingKey)}
+            onChange={(next) => void handleTogglePreference('studyGroupsEnabled', next)}
+          />
+
+          <ToggleRow
+            id="toggle-pref-tutoring"
+            label="Peer-to-Teach / Tutoring notifications"
+            description="Alerts for tutoring session proposals, confirmations, reschedules, and feedback."
+            checked={notificationPreferences.tutoringEnabled}
+            disabled={notificationPreferencesLoading || Boolean(prefsSavingKey)}
+            onChange={(next) => void handleTogglePreference('tutoringEnabled', next)}
+          />
+
+          <ToggleRow
+            id="toggle-pref-resources"
+            label="Study Resources / Notes / PYQs notifications"
+            description="Alerts when uploaded notes, study resources, or PYQ papers are reviewed or approved."
+            checked={notificationPreferences.resourcesEnabled}
+            disabled={notificationPreferencesLoading || Boolean(prefsSavingKey)}
+            onChange={(next) => void handleTogglePreference('resourcesEnabled', next)}
+          />
+
+          <ToggleRow
+            id="toggle-pref-email"
+            label="Email notifications (SES)"
+            description="Receive transactional notification emails via Amazon SES in addition to in-app alerts."
+            checked={notificationPreferences.emailEnabled}
+            disabled={notificationPreferencesLoading || Boolean(prefsSavingKey)}
+            onChange={(next) => void handleTogglePreference('emailEnabled', next)}
+          />
+
           <ToggleRow
             id="toggle-notifications"
             label="In-app notifications"

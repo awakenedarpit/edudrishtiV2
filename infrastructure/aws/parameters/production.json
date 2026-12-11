@@ -62,5 +62,17 @@
   {
     "ParameterKey": "CognitoProvisioningEnabled",
     "ParameterValue": "true"
+  },
+  {
+    "ParameterKey": "SesSenderEmail",
+    "ParameterValue": "REPLACE_WITH_VERIFIED_SES_SENDER_EMAIL"
+  },
+  {
+    "ParameterKey": "SesEnabled",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "NotificationsEventMode",
+    "ParameterValue": "eventbridge"
   }
 ]

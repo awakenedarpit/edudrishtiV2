@@ -1,0 +1,60 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteScopedFunctionLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:us-east-1:<AWS_ACCOUNT_ID>:log-group:/aws/lambda/edudrishti-<APP_ENV>-notification-processor:log-stream:*"
+      ]
+    },
+    {
+      "Sid": "ConsumeScopedNotificationQueue",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:ChangeMessageVisibility"
+      ],
+      "Resource": [
+        "arn:aws:sqs:us-east-1:<AWS_ACCOUNT_ID>:edudrishti-<APP_ENV>-notifications-queue"
+      ]
+    },
+    {
+      "Sid": "ReadScopedNeonDatabaseSecretOptional",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue"
+      ],
+      "Resource": [
+        "arn:aws:secretsmanager:us-east-1:<AWS_ACCOUNT_ID>:secret:edudrishti/<APP_ENV>/neon-database-url-<SECRET_ID>"
+      ]
+    },
+    {
+      "Sid": "DecryptWithScopedKmsKeyOptional",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt"
+      ],
+      "Resource": [
+        "arn:aws:kms:us-east-1:<AWS_ACCOUNT_ID>:key/<KMS_KEY_ID>"
+      ]
+    },
+    {
+      "Sid": "SendScopedNotificationEmailsOptional",
+      "Effect": "Allow",
+      "Action": [
+        "ses:SendEmail",
+        "ses:SendRawEmail"
+      ],
+      "Resource": [
+        "arn:aws:ses:us-east-1:<AWS_ACCOUNT_ID>:identity/<VERIFIED_SES_SENDER_EMAIL>"
+      ]
+    }
+  ]
+}

@@ -105,3 +105,36 @@ export async function deleteNotification(
     next(err);
   }
 }
+
+export async function getNotificationPreferences(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const user = requireAuthenticatedUser(req, res);
+    if (!user) return;
+
+    const result = await notificationsService.getNotificationPreferences(user);
+    sendSuccess(res, result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function patchNotificationPreferences(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const user = requireAuthenticatedUser(req, res);
+    if (!user) return;
+
+    const patch = (req.validated?.body ?? req.body) as notificationsService.UpdateNotificationPreferencesPatch;
+    const result = await notificationsService.updateNotificationPreferences(user, patch);
+    sendSuccess(res, result);
+  } catch (err) {
+    next(err);
+  }
+}

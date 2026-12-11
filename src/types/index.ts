@@ -817,6 +817,15 @@ export interface PaginatedNotificationsResponse {
   unreadCount: number;
 }
 
+export interface NotificationPreferences {
+  peerMatchingEnabled: boolean;
+  studyGroupsEnabled: boolean;
+  tutoringEnabled: boolean;
+  resourcesEnabled: boolean;
+  emailEnabled: boolean;
+  updatedAt?: string;
+}
+
 export interface ActivityItem {
   id: string;
   type: 'group' | 'match' | 'request' | 'tutoring' | 'message';

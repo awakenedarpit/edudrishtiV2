@@ -86,6 +86,7 @@ import type {
   NotesPoolItem,
   NotificationItem,
   NotificationPagination,
+  NotificationPreferences,
   PYQPaper,
   PaginatedNotificationsResponse,
   PendingAuthChallenge,
@@ -351,6 +352,13 @@ export interface AppContextValue {
   markNotificationRead: (id: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
   deleteNotification: (id: string) => Promise<void>;
+  notificationPreferences: NotificationPreferences;
+  notificationPreferencesLoading: boolean;
+  notificationPreferencesError: string | null;
+  loadNotificationPreferences: () => Promise<NotificationPreferences>;
+  updateNotificationPreferences: (
+    updates: Partial<Omit<NotificationPreferences, 'updatedAt'>>
+  ) => Promise<NotificationPreferences>;
 
   // Dashboard Feeds
   upcomingSessions: UpcomingSession[];
@@ -369,6 +377,14 @@ export interface AppContextValue {
 
 const THEME_STORAGE_KEY = 'edudrishti-theme';
 const SELECTED_PORTAL_STORAGE_KEY = 'edudrishti-selected-portal';
+
+const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  peerMatchingEnabled: true,
+  studyGroupsEnabled: true,
+  tutoringEnabled: true,
+  resourcesEnabled: true,
+  emailEnabled: true,
+};
 
 const EMPTY_AUTH_USER: AuthUser = {
   id: '',
@@ -657,6 +673,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       total: isSandboxMode ? MOCK_NOTIFICATIONS.length : 0,
       totalPages: 1,
     }));
+  const [notificationPreferences, setNotificationPreferences] =
+    useState<NotificationPreferences>(DEFAULT_NOTIFICATION_PREFERENCES);
+  const [notificationPreferencesLoading, setNotificationPreferencesLoading] =
+    useState<boolean>(false);
+  const [notificationPreferencesError, setNotificationPreferencesError] =
+    useState<string | null>(null);
   const [upcomingSessions] = useState<UpcomingSession[]>(() =>
     isSandboxMode ? MOCK_UPCOMING_SESSIONS : []
   );
@@ -5019,6 +5041,72 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [addToast, isSandboxMode, loadNotifications]
   );
 
+  const notificationPreferencesRef = useRef(notificationPreferences);
+  useLayoutEffect(() => {
+    notificationPreferencesRef.current = notificationPreferences;
+  }, [notificationPreferences]);
+
+  const loadNotificationPreferences = useCallback(async (): Promise<NotificationPreferences> => {
+    if (isSandboxMode) {
+      setNotificationPreferencesError(null);
+      return notificationPreferencesRef.current;
+    }
+
+    setNotificationPreferencesLoading(true);
+    setNotificationPreferencesError(null);
+    try {
+      const prefs = await apiClient.getNotificationPreferences();
+      setNotificationPreferences(prefs);
+      return prefs;
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to load notification preferences.';
+      setNotificationPreferencesError(message);
+      throw err;
+    } finally {
+      setNotificationPreferencesLoading(false);
+    }
+  }, [isSandboxMode]);
+
+  const updateNotificationPreferences = useCallback(
+    async (
+      updates: Partial<Omit<NotificationPreferences, 'updatedAt'>>
+    ): Promise<NotificationPreferences> => {
+      const previous = notificationPreferencesRef.current;
+      const optimistic: NotificationPreferences = {
+        ...previous,
+        ...updates,
+        updatedAt: new Date().toISOString(),
+      };
+
+      setNotificationPreferencesError(null);
+      setNotificationPreferences(optimistic);
+
+      if (isSandboxMode) {
+        addToast('Notification preferences saved (sandbox).', 'success');
+        return optimistic;
+      }
+
+      try {
+        const saved = await apiClient.updateNotificationPreferences(updates);
+        setNotificationPreferences(saved);
+        return saved;
+      } catch (err) {
+        setNotificationPreferences(previous);
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Failed to update notification preferences.';
+        setNotificationPreferencesError(message);
+        addToast(message, 'error');
+        throw err;
+      }
+    },
+    [addToast, isSandboxMode]
+  );
+
   const oidcSyncPending =
     !isSandboxMode &&
     oidcIsAuthenticated &&
@@ -5154,6 +5242,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       markNotificationRead,
       markAllNotificationsRead,
       deleteNotification,
+      notificationPreferences,
+      notificationPreferencesLoading,
+      notificationPreferencesError,
+      loadNotificationPreferences,
+      updateNotificationPreferences,
       upcomingSessions,
       recentActivities,
       toasts,
@@ -5285,6 +5378,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       markNotificationRead,
       markAllNotificationsRead,
       deleteNotification,
+      notificationPreferences,
+      notificationPreferencesLoading,
+      notificationPreferencesError,
+      loadNotificationPreferences,
+      updateNotificationPreferences,
       upcomingSessions,
       recentActivities,
       toasts,

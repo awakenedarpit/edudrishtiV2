@@ -1,11 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  EduDrishti Phase 3 AWS SAM Infrastructure Template
+  EduDrishti Phase 3 + Phase 5 (IaC only, NOT deployed) AWS SAM Infrastructure Template
   (Private S3 + CloudFront OAC + Security Response Headers + API Gateway HTTP API
   with Cognito JWT Authorizer + 4 Modular Node.js 22 Lambda Functions + External Neon
-  PostgreSQL via Secrets Manager / KMS + 5-Prefix Private S3 Vault + CloudWatch + Least-Privilege IAM).
-  Aurora, RDS, RDS Proxy, EventBridge workers, SQS, and SNS/SES are intentionally excluded.
+  PostgreSQL via Secrets Manager / KMS + 5-Prefix Private S3 Vault + CloudWatch + Least-Privilege IAM
+  + Phase 5 EventBridge Event Bus, SQS Queue/DLQ, NotificationProcessor Lambda, DLQ Alarm, and optional SES).
+  Aurora, RDS, and RDS Proxy remain intentionally excluded.
 
 Parameters:
   AppEnv:
@@ -120,6 +121,27 @@ Parameters:
       - 'false'
     Description: Enables Cognito admin user provisioning sync in AuthIdentityFunction.
 
+  SesSenderEmail:
+    Type: String
+    Default: ''
+    Description: Verified Amazon SES sender email address for Phase 5 notification emails (leave empty when SES is disabled).
+
+  SesEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'false'
+      - 'true'
+    Description: Enables outbound Amazon SES email dispatch in NotificationProcessorFunction.
+
+  NotificationsEventMode:
+    Type: String
+    Default: eventbridge
+    AllowedValues:
+      - local
+      - eventbridge
+    Description: Phase 5 notification event dispatch mode (local in-process or Amazon EventBridge).
+
 Mappings:
   EnvConfigMap:
     development:
@@ -147,6 +169,9 @@ Conditions:
     - !Not [!Equals [!Ref AcmCertificateArn, '']]
   HasDatabaseSecretArn: !Not [!Equals [!Ref DatabaseSecretArn, '']]
   HasKmsKeyArn: !Not [!Equals [!Ref KmsKeyArn, '']]
+  HasSesEnabled: !Equals [!Ref SesEnabled, 'true']
+  HasSesSenderEmail: !Not [!Equals [!Ref SesSenderEmail, '']]
+  IsEventBridgeMode: !Equals [!Ref NotificationsEventMode, 'eventbridge']
 
 Globals:
   Function:
@@ -177,6 +202,8 @@ Globals:
           - HasCustomDomain
           - !Sub 'https://${CustomDomainName}'
           - !Sub 'https://${FrontendDistribution.DomainName}'
+        EVENT_BUS_NAME: !Ref EduDrishtiEventBus
+        NOTIFICATIONS_EVENT_MODE: !Ref NotificationsEventMode
 
 Resources:
   # ===========================================================================
@@ -463,6 +490,19 @@ Resources:
                   Resource:
                     - !Ref KmsKeyArn
           - !Ref AWS::NoValue
+        - !If
+          - IsEventBridgeMode
+          - PolicyName: EventBridgePutEventsAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: PutNotificationEventsToScopedBus
+                  Effect: Allow
+                  Action:
+                    - events:PutEvents
+                  Resource:
+                    - !GetAtt EduDrishtiEventBus.Arn
+          - !Ref AWS::NoValue
 
   AuthIdentityFunction:
     Type: AWS::Serverless::Function
@@ -662,6 +702,19 @@ Resources:
                   Resource:
                     - !Ref KmsKeyArn
           - !Ref AWS::NoValue
+        - !If
+          - IsEventBridgeMode
+          - PolicyName: EventBridgePutEventsAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: PutNotificationEventsToScopedBus
+                  Effect: Allow
+                  Action:
+                    - events:PutEvents
+                  Resource:
+                    - !GetAtt EduDrishtiEventBus.Arn
+          - !Ref AWS::NoValue
 
   AcademicsVaultFunction:
     Type: AWS::Serverless::Function
@@ -817,6 +870,19 @@ Resources:
                   Resource:
                     - !Ref KmsKeyArn
           - !Ref AWS::NoValue
+        - !If
+          - IsEventBridgeMode
+          - PolicyName: EventBridgePutEventsAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: PutNotificationEventsToScopedBus
+                  Effect: Allow
+                  Action:
+                    - events:PutEvents
+                  Resource:
+                    - !GetAtt EduDrishtiEventBus.Arn
+          - !Ref AWS::NoValue
 
   GroupsCollabFunction:
     Type: AWS::Serverless::Function
@@ -915,6 +981,19 @@ Resources:
                   Resource:
                     - !Ref KmsKeyArn
           - !Ref AWS::NoValue
+        - !If
+          - IsEventBridgeMode
+          - PolicyName: EventBridgePutEventsAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: PutNotificationEventsToScopedBus
+                  Effect: Allow
+                  Action:
+                    - events:PutEvents
+                  Resource:
+                    - !GetAtt EduDrishtiEventBus.Arn
+          - !Ref AWS::NoValue
 
   PeerMatchingApiFunction:
     Type: AWS::Serverless::Function
@@ -993,6 +1072,223 @@ Resources:
             Path: /api/v1/matching/{proxy+}
             Method: ANY
 
+  # ===========================================================================
+  # 4. PHASE 5: EVENT-DRIVEN NOTIFICATION PIPELINE (IaC ONLY - NOT DEPLOYED)
+  # ===========================================================================
+  EduDrishtiEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub 'edudrishti-${AppEnv}-events'
+      Tags:
+        - Key: Project
+          Value: EduDrishti
+        - Key: Environment
+          Value: !Ref AppEnv
+        - Key: Component
+          Value: Notifications
+
+  NotificationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'edudrishti-${AppEnv}-notifications-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: EduDrishti
+        - Key: Environment
+          Value: !Ref AppEnv
+        - Key: Component
+          Value: Notifications
+
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'edudrishti-${AppEnv}-notifications-queue'
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDeadLetterQueue.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: Project
+          Value: EduDrishti
+        - Key: Environment
+          Value: !Ref AppEnv
+        - Key: Component
+          Value: Notifications
+
+  NotificationEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'edudrishti-${AppEnv}-notification-events'
+      Description: Routes EduDrishti domain notification events to the SQS notification queue
+      EventBusName: !Ref EduDrishtiEventBus
+      State: ENABLED
+      EventPattern:
+        detail-type:
+          - PeerMatchCreated
+          - PeerMatchUpdated
+          - StudyGroupInvitationCreated
+          - StudyGroupMemberJoined
+          - TutoringRequestCreated
+          - ResourcePublished
+          - AccountStatusChanged
+          - AdminAnnouncement
+      Targets:
+        - Id: NotificationQueueTarget
+          Arn: !GetAtt NotificationQueue.Arn
+
+  NotificationQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref NotificationQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSendMessage
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt NotificationQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt NotificationEventRule.Arn
+
+  NotificationProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/edudrishti-${AppEnv}-notification-processor'
+      RetentionInDays: !FindInMap [EnvConfigMap, !Ref AppEnv, LogRetentionDays]
+
+  NotificationDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'edudrishti-${AppEnv}-notifications-dlq-not-empty'
+      AlarmDescription: Alerts when one or more failed notification messages arrive in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotificationDeadLetterQueue.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  NotificationProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'edudrishti-${AppEnv}-notification-processor-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: NotificationProcessorCloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteScopedFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/edudrishti-${AppEnv}-notification-processor:log-stream:*'
+        - PolicyName: NotificationProcessorSqsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ConsumeScopedNotificationQueue
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  - !GetAtt NotificationQueue.Arn
+        - !If
+          - HasDatabaseSecretArn
+          - PolicyName: SecretsManagerAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedNeonDatabaseSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasKmsKeyArn
+          - PolicyName: KmsDecryptAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: DecryptWithScopedKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource:
+                    - !Ref KmsKeyArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasSesEnabled
+          - PolicyName: SesSendEmailAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: SendScopedNotificationEmails
+                  Effect: Allow
+                  Action:
+                    - ses:SendEmail
+                    - ses:SendRawEmail
+                  Resource:
+                    - !If
+                      - HasSesSenderEmail
+                      - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesSenderEmail}'
+                      - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+          - !Ref AWS::NoValue
+
+  NotificationProcessorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: NotificationProcessorLogGroup
+    Properties:
+      FunctionName: !Sub 'edudrishti-${AppEnv}-notification-processor'
+      CodeUri: ../../backend
+      Handler: dist/src/lambda/notificationProcessorHandler.handler
+      Role: !GetAtt NotificationProcessorRole.Arn
+      Runtime: nodejs22.x
+      Timeout: 30
+      Description: Async EventBridge/SQS notification consumer and optional SES email dispatcher
+      Environment:
+        Variables:
+          DB_POOL_MAX: '2'
+          DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+          DATABASE_SSL: !Ref DatabaseSsl
+          SES_SENDER_EMAIL: !Ref SesSenderEmail
+          SES_ENABLED: !Ref SesEnabled
+      Events:
+        NotificationQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
 Outputs:
   FrontendBucketName:
     Description: Private S3 bucket hosting the compiled Vite frontend bundle
@@ -1036,3 +1332,19 @@ Outputs:
   PeerMatchingApiFunctionArn:
     Description: ARN of the Peer Matching & Notifications Lambda function
     Value: !GetAtt PeerMatchingApiFunction.Arn
+
+  EventBusName:
+    Description: Name of the Phase 5 EduDrishti EventBridge event bus
+    Value: !Ref EduDrishtiEventBus
+
+  NotificationQueueUrl:
+    Description: URL of the Phase 5 SQS notification queue
+    Value: !Ref NotificationQueue
+
+  NotificationDlqUrl:
+    Description: URL of the Phase 5 SQS notification dead-letter queue
+    Value: !Ref NotificationDeadLetterQueue
+
+  NotificationProcessorFunctionArn:
+    Description: ARN of the Phase 5 Notification Processor Lambda function
+    Value: !GetAtt NotificationProcessorFunction.Arn

@@ -61,6 +61,9 @@ export type DatabaseSslMode = z.infer<typeof databaseSslSchema>;
 const databasePoolModeSchema = z.enum(['pooled', 'direct']);
 export type DatabasePoolMode = z.infer<typeof databasePoolModeSchema>;
 
+const notificationsEventModeSchema = z.enum(['local', 'eventbridge']);
+export type NotificationsEventMode = z.infer<typeof notificationsEventModeSchema>;
+
 function isLocalDatabaseUrl(connectionString: string): boolean {
   if (!connectionString) return false;
   try {
@@ -93,6 +96,11 @@ const rawEnvSchema = z.object({
   COGNITO_USER_POOL_ID: z.string().trim().min(1).default('us-east-1_blt6qzv6M'),
   COGNITO_CLIENT_ID: z.string().trim().min(1).default('4cef2pvemeh3a2i8dfcibadum9'),
   COGNITO_PROVISIONING_ENABLED: z.string().trim().optional(),
+  SES_SENDER_EMAIL: z.string().trim().default(''),
+  SES_ENABLED: z.string().trim().default('false'),
+  EVENTBRIDGE_BUS_NAME: z.string().trim().default(''),
+  NOTIFICATION_QUEUE_URL: z.string().trim().default(''),
+  NOTIFICATIONS_EVENT_MODE: notificationsEventModeSchema.default('local'),
   FRONTEND_ORIGIN: z.string().trim().default('http://localhost:5173'),
   ALLOWED_ORIGINS: z.string().trim().optional(),
   ALLOWED_ORIGIN: z.string().trim().optional(),
@@ -131,6 +139,12 @@ const parsed = rawEnvSchema.safeParse({
     process.env.USER_POOL_CLIENT_ID ||
     '4cef2pvemeh3a2i8dfcibadum9',
   COGNITO_PROVISIONING_ENABLED: process.env.COGNITO_PROVISIONING_ENABLED,
+  SES_SENDER_EMAIL: process.env.SES_SENDER_EMAIL ?? '',
+  SES_ENABLED: process.env.SES_ENABLED?.trim().toLowerCase() || 'false',
+  EVENTBRIDGE_BUS_NAME: process.env.EVENTBRIDGE_BUS_NAME ?? '',
+  NOTIFICATION_QUEUE_URL: process.env.NOTIFICATION_QUEUE_URL ?? '',
+  NOTIFICATIONS_EVENT_MODE:
+    process.env.NOTIFICATIONS_EVENT_MODE?.trim().toLowerCase() || undefined,
   FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || 'http://localhost:5173',
   ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
   ALLOWED_ORIGIN: process.env.ALLOWED_ORIGIN,
@@ -205,6 +219,11 @@ export interface EnvConfig {
   COGNITO_USER_POOL_ID: string;
   COGNITO_CLIENT_ID: string;
   COGNITO_PROVISIONING_ENABLED: boolean;
+  SES_SENDER_EMAIL: string;
+  SES_ENABLED: boolean;
+  EVENTBRIDGE_BUS_NAME: string;
+  NOTIFICATION_QUEUE_URL: string;
+  NOTIFICATIONS_EVENT_MODE: NotificationsEventMode;
   FRONTEND_ORIGIN: string;
   ALLOWED_ORIGINS: string[];
   LOCAL_JWT_SECRET: string;
@@ -231,6 +250,11 @@ export const env: EnvConfig = {
   COGNITO_USER_POOL_ID: raw.COGNITO_USER_POOL_ID,
   COGNITO_CLIENT_ID: raw.COGNITO_CLIENT_ID,
   COGNITO_PROVISIONING_ENABLED: raw.COGNITO_PROVISIONING_ENABLED === 'true',
+  SES_SENDER_EMAIL: raw.SES_SENDER_EMAIL,
+  SES_ENABLED: raw.SES_ENABLED === 'true',
+  EVENTBRIDGE_BUS_NAME: raw.EVENTBRIDGE_BUS_NAME,
+  NOTIFICATION_QUEUE_URL: raw.NOTIFICATION_QUEUE_URL,
+  NOTIFICATIONS_EVENT_MODE: raw.NOTIFICATIONS_EVENT_MODE,
   FRONTEND_ORIGIN: raw.FRONTEND_ORIGIN,
   ALLOWED_ORIGINS: parsedAllowedOrigins,
   LOCAL_JWT_SECRET: resolvedLocalJwtSecret,
@@ -257,6 +281,11 @@ export const {
   COGNITO_USER_POOL_ID,
   COGNITO_CLIENT_ID,
   COGNITO_PROVISIONING_ENABLED,
+  SES_SENDER_EMAIL,
+  SES_ENABLED,
+  EVENTBRIDGE_BUS_NAME,
+  NOTIFICATION_QUEUE_URL,
+  NOTIFICATIONS_EVENT_MODE,
   FRONTEND_ORIGIN,
   ALLOWED_ORIGINS,
   LOCAL_JWT_SECRET,

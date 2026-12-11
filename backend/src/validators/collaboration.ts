@@ -66,3 +66,26 @@ export const listNotificationsQuerySchema = z.object({
 export const notificationIdParamSchema = z.object({
   id: z.string().trim().min(1, 'Notification id is required.').max(128),
 });
+
+export const updateNotificationPreferencesSchema = z
+  .object({
+    peerMatchingEnabled: z.boolean().optional(),
+    studyGroupsEnabled: z.boolean().optional(),
+    tutoringEnabled: z.boolean().optional(),
+    resourcesEnabled: z.boolean().optional(),
+    emailEnabled: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      value.peerMatchingEnabled !== undefined ||
+      value.studyGroupsEnabled !== undefined ||
+      value.tutoringEnabled !== undefined ||
+      value.resourcesEnabled !== undefined ||
+      value.emailEnabled !== undefined,
+    { message: 'At least one notification preference field must be provided.' }
+  );
+
+export type UpdateNotificationPreferencesInput = z.infer<
+  typeof updateNotificationPreferencesSchema
+>;

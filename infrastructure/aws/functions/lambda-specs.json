@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.0.0",
-  "phase": "phase-3",
+  "phase": "phase-3+phase-5-iac",
   "databaseBackend": "external-neon-postgresql",
   "sharedDatabaseSecretsPolicyFile": "infrastructure/aws/policies/database-secrets-iam.json",
   "runtime": "nodejs22.x",
@@ -95,6 +95,17 @@
       "FRONTEND_ORIGIN": {
         "required": true,
         "notes": "Primary CloudFront or custom domain HTTPS origin."
+      },
+      "EVENT_BUS_NAME": {
+        "required": false,
+        "default": "edudrishti-${AppEnv}-events",
+        "notes": "Phase 5 EventBridge event bus name for domain notification events (IaC defined, not deployed)."
+      },
+      "NOTIFICATIONS_EVENT_MODE": {
+        "required": false,
+        "default": "eventbridge",
+        "allowedValues": ["local", "eventbridge"],
+        "notes": "Phase 5 notification event dispatch mode."
       }
     },
     "functionSpecific": {
@@ -108,6 +119,19 @@
         "AWS_S3_BUCKET": {
           "required": true,
           "notes": "Existing private S3 documents vault bucket name from DocumentsBucketName parameter (edudrishti-dev-documents-267191325747-us-east-1-an in dev; 5 prefixes: pyqs/*, study-resources/*, notes-pool/*, group-attachments/*, collaborations/*)."
+        }
+      },
+      "NotificationProcessorFunction": {
+        "SES_SENDER_EMAIL": {
+          "required": false,
+          "default": "",
+          "notes": "Verified Amazon SES sender email address when SES_ENABLED=true."
+        },
+        "SES_ENABLED": {
+          "required": false,
+          "default": "false",
+          "allowedValues": ["false", "true"],
+          "notes": "Enables outbound Amazon SES email dispatch for processed notifications."
         }
       }
     }
@@ -212,12 +236,32 @@
         { "method": "ANY", "path": "/api/v1/tutors/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/matching/{proxy+}" }
       ]
+    },
+    {
+      "logicalId": "NotificationProcessorFunction",
+      "blueprintName": "notification-processor-fn",
+      "functionNamePattern": "edudrishti-${AppEnv}-notification-processor",
+      "handler": "dist/src/lambda/notificationProcessorHandler.handler",
+      "runtime": "nodejs22.x",
+      "memorySizeMb": 512,
+      "timeoutSeconds": 30,
+      "logGroup": "/aws/lambda/edudrishti-${AppEnv}-notification-processor",
+      "iamPolicyFile": "infrastructure/aws/policies/notification-processor-iam.json",
+      "eventSources": [
+        {
+          "type": "SQS",
+          "queueLogicalId": "NotificationQueue",
+          "batchSize": 10,
+          "functionResponseTypes": ["ReportBatchItemFailures"]
+        }
+      ],
+      "openRoutes": [],
+      "authorizedRoutes": []
     }
   ],
   "excludedResources": [
     "Aurora PostgreSQL Serverless v2 + RDS Proxy",
-    "EventBridge (edudrishti-bus) + SQS (edudrishti-matching-queue/dlq) + peer-matching-worker-fn",
     "EventBridge Scheduler + maintenance-expiry-fn",
-    "SNS/SES email dispatch"
+    "Phase 5 EventBridge bus (edudrishti-${AppEnv}-events), SQS queue/DLQ, NotificationProcessorFunction, DLQ alarm, and optional SES email dispatch are defined as IaC in template.yaml and NOT deployed"
   ]
 }

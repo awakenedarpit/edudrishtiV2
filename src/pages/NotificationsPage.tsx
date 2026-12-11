@@ -7,6 +7,7 @@ import {
   Filter,
   Loader2,
   RefreshCw,
+  Settings,
 } from 'lucide-react';
 import {
   EmptyState,
@@ -48,6 +49,7 @@ const TYPE_FILTER_OPTIONS: { value: TypeFilter; label: string }[] = [
 export function NotificationsPage() {
   const navigate = useNavigate();
   const {
+    currentUser,
     notifications,
     unreadNotificationCount,
     notificationsLoading,
@@ -58,6 +60,9 @@ export function NotificationsPage() {
     markAllNotificationsRead,
     deleteNotification,
   } = useAppContext();
+
+  const isAdmin =
+    currentUser.role === 'ADMIN' || currentUser.role === 'SUPER_ADMIN';
 
   const [readFilter, setReadFilter] = useState<ReadFilter>('all');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('ALL');
@@ -143,6 +148,15 @@ export function NotificationsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => navigate(isAdmin ? '/admin/settings' : '/student/settings')}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-bg-surface)] px-3.5 py-2 text-xs font-semibold text-[var(--color-text-primary)] shadow-[var(--shadow-xs)] transition-colors duration-[120ms] ease-out hover:bg-[var(--color-surface-container)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary-ring)] cursor-pointer"
+            >
+              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+              Preferences
+            </button>
+
             <button
               type="button"
               onClick={handleRefresh}

@@ -248,3 +248,146 @@ export async function deleteNotification(
 
   return { deleted: true, id: res.rows[0].id };
 }
+
+export interface NotificationPreferencesDto {
+  userId: string;
+  peerMatchingEnabled: boolean;
+  studyGroupsEnabled: boolean;
+  tutoringEnabled: boolean;
+  resourcesEnabled: boolean;
+  emailEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface UpdateNotificationPreferencesPatch {
+  peerMatchingEnabled?: boolean;
+  studyGroupsEnabled?: boolean;
+  tutoringEnabled?: boolean;
+  resourcesEnabled?: boolean;
+  emailEnabled?: boolean;
+}
+
+interface NotificationPreferencesRow {
+  user_id: string;
+  peer_matching_enabled: boolean;
+  study_groups_enabled: boolean;
+  tutoring_enabled: boolean;
+  resources_enabled: boolean;
+  email_enabled: boolean;
+  updated_at: Date | string;
+}
+
+function defaultNotificationPreferences(userId: string): NotificationPreferencesDto {
+  return {
+    userId,
+    peerMatchingEnabled: true,
+    studyGroupsEnabled: true,
+    tutoringEnabled: true,
+    resourcesEnabled: true,
+    emailEnabled: false,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function mapPreferencesRow(row: NotificationPreferencesRow): NotificationPreferencesDto {
+  return {
+    userId: row.user_id,
+    peerMatchingEnabled: Boolean(row.peer_matching_enabled),
+    studyGroupsEnabled: Boolean(row.study_groups_enabled),
+    tutoringEnabled: Boolean(row.tutoring_enabled),
+    resourcesEnabled: Boolean(row.resources_enabled),
+    emailEnabled: Boolean(row.email_enabled),
+    updatedAt: toIsoString(row.updated_at) ?? new Date().toISOString(),
+  };
+}
+
+/** Reads a user's notification preferences, falling back to safe defaults if no row exists yet. */
+export async function getNotificationPreferencesByUserId(
+  userId: string
+): Promise<NotificationPreferencesDto> {
+  const res = await query<NotificationPreferencesRow>(
+    `SELECT user_id, peer_matching_enabled, study_groups_enabled, tutoring_enabled,
+            resources_enabled, email_enabled, updated_at
+     FROM notification_preferences
+     WHERE user_id = $1
+     LIMIT 1`,
+    [userId]
+  );
+
+  if (!res.rows[0]) {
+    return defaultNotificationPreferences(userId);
+  }
+
+  return mapPreferencesRow(res.rows[0]);
+}
+
+/** Returns the authenticated user's notification preferences. */
+export async function getNotificationPreferences(
+  actor: AuthenticatedUser
+): Promise<{ preferences: NotificationPreferencesDto }> {
+  const preferences = await getNotificationPreferencesByUserId(actor.id);
+  return { preferences };
+}
+
+/** Upserts partial notification preference changes and mirrors `email_digest_enabled` on `users`. */
+export async function updateNotificationPreferences(
+  actor: AuthenticatedUser,
+  patch: UpdateNotificationPreferencesPatch
+): Promise<{ preferences: NotificationPreferencesDto }> {
+  const current = await getNotificationPreferencesByUserId(actor.id);
+
+  const nextPeerMatching = patch.peerMatchingEnabled ?? current.peerMatchingEnabled;
+  const nextStudyGroups = patch.studyGroupsEnabled ?? current.studyGroupsEnabled;
+  const nextTutoring = patch.tutoringEnabled ?? current.tutoringEnabled;
+  const nextResources = patch.resourcesEnabled ?? current.resourcesEnabled;
+  const nextEmail = patch.emailEnabled ?? current.emailEnabled;
+
+  const res = await query<NotificationPreferencesRow>(
+    `INSERT INTO notification_preferences (
+       user_id, peer_matching_enabled, study_groups_enabled, tutoring_enabled,
+       resources_enabled, email_enabled, updated_at
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       peer_matching_enabled = EXCLUDED.peer_matching_enabled,
+       study_groups_enabled = EXCLUDED.study_groups_enabled,
+       tutoring_enabled = EXCLUDED.tutoring_enabled,
+       resources_enabled = EXCLUDED.resources_enabled,
+       email_enabled = EXCLUDED.email_enabled,
+       updated_at = NOW()
+     RETURNING user_id, peer_matching_enabled, study_groups_enabled, tutoring_enabled,
+               resources_enabled, email_enabled, updated_at`,
+    [
+      actor.id,
+      nextPeerMatching,
+      nextStudyGroups,
+      nextTutoring,
+      nextResources,
+      nextEmail,
+    ]
+  );
+
+  if (patch.emailEnabled !== undefined) {
+    await query(
+      `UPDATE users
+       SET email_digest_enabled = $2,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [actor.id, nextEmail]
+    );
+  }
+
+  const preferences = res.rows[0]
+    ? mapPreferencesRow(res.rows[0])
+    : {
+        userId: actor.id,
+        peerMatchingEnabled: nextPeerMatching,
+        studyGroupsEnabled: nextStudyGroups,
+        tutoringEnabled: nextTutoring,
+        resourcesEnabled: nextResources,
+        emailEnabled: nextEmail,
+        updatedAt: new Date().toISOString(),
+      };
+
+  return { preferences };
+}

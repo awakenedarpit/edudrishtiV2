@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import * as notificationsController from '../controllers/notificationsController';
 import { requireAuth } from '../middleware/auth';
-import { validateParams, validateQuery } from '../middleware/validate';
+import { validateBody, validateParams, validateQuery } from '../middleware/validate';
 import {
   listNotificationsQuerySchema,
   notificationIdParamSchema,
+  updateNotificationPreferencesSchema,
 } from '../validators/collaboration';
 
 const router = Router();
@@ -17,6 +18,12 @@ router.get(
   notificationsController.getNotifications
 );
 router.get('/unread-count', notificationsController.getUnreadCount);
+router.get('/preferences', notificationsController.getNotificationPreferences);
+router.patch(
+  '/preferences',
+  validateBody(updateNotificationPreferencesSchema),
+  notificationsController.patchNotificationPreferences
+);
 router.patch('/read-all', notificationsController.patchReadAllNotifications);
 router.post('/read-all', notificationsController.patchReadAllNotifications);
 router.patch(
