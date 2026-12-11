@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: edudrishti-backend
+    runtime: node
+    plan: free
+    region: oregon
+    rootDir: backend
+    # --include=dev ensures TypeScript is installed even when NODE_ENV=production
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run db:migrate && npm run start
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+
+      # Neon Serverless PostgreSQL (set in Render Dashboard; include ?sslmode=require)
+      # Pooled (-pooler) connection string for runtime pg.Pool
+      - key: DATABASE_URL
+        sync: false
+      # Direct unpooled connection string for SQL migrations (npm run db:migrate)
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
+
+      # Amazon Cognito JWKS RS256 Verification & Optional Admin Provisioning Sync
+      - key: COGNITO_REGION
+        value: us-east-1
+      - key: COGNITO_USER_POOL_ID
+        sync: false
+      - key: COGNITO_CLIENT_ID
+        sync: false
+      - key: COGNITO_PROVISIONING_ENABLED
+        value: "false"
+
+      # CORS & Local/Fallback Portal JWT Signing
+      # Comma-separated frontend origins, e.g. https://your-app.vercel.app
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: LOCAL_JWT_SECRET
+        generateValue: true
+
+      # Optional Phase 3: AWS S3 Private Document Vault (leave unset until S3 is enabled)
+      - key: AWS_REGION
+        sync: false
+      - key: AWS_S3_BUCKET
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false

@@ -1,0 +1,33 @@
+import { Router } from 'express';
+import * as notificationsController from '../controllers/notificationsController';
+import { requireAuth } from '../middleware/auth';
+import { validateParams, validateQuery } from '../middleware/validate';
+import {
+  listNotificationsQuerySchema,
+  notificationIdParamSchema,
+} from '../validators/collaboration';
+
+const router = Router();
+
+router.use(requireAuth);
+
+router.get(
+  '/',
+  validateQuery(listNotificationsQuerySchema),
+  notificationsController.getNotifications
+);
+router.get('/unread-count', notificationsController.getUnreadCount);
+router.patch('/read-all', notificationsController.patchReadAllNotifications);
+router.post('/read-all', notificationsController.patchReadAllNotifications);
+router.patch(
+  '/:id/read',
+  validateParams(notificationIdParamSchema),
+  notificationsController.patchNotificationRead
+);
+router.delete(
+  '/:id',
+  validateParams(notificationIdParamSchema),
+  notificationsController.deleteNotification
+);
+
+export default router;

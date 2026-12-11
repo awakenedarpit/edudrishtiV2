@@ -1,3 +1,5 @@
+import type { AdminPermission, UserRole } from '../types';
+
 export type NavIconKey =
   | 'LayoutDashboard'
   | 'Compass'
@@ -8,14 +10,29 @@ export type NavIconKey =
   | 'MessageSquare'
   | 'Bell'
   | 'UserCircle'
-  | 'Settings';
+  | 'Settings'
+  | 'FileText'
+  | 'FolderOpen'
+  | 'BookOpen'
+  | 'UserCog'
+  | 'ShieldCheck'
+  | 'GitBranch'
+  | 'CalendarRange'
+  | 'Layers'
+  | 'KeyRound'
+  | 'StickyNote';
 
 export type NavBadgeKey =
   | 'matches'
   | 'messages'
   | 'notifications'
   | 'tutoring'
-  | 'requests';
+  | 'requests'
+  | 'pyqs'
+  | 'resources'
+  | 'notesPool'
+  | 'students'
+  | 'admins';
 
 export interface NavigationItem {
   id: string;
@@ -23,72 +40,163 @@ export interface NavigationItem {
   path: string;
   icon: NavIconKey;
   badgeKey?: NavBadgeKey;
+  requiredPermission?: AdminPermission;
+  requiredRoles?: UserRole[];
 }
 
-export const MAIN_NAVIGATION: NavigationItem[] = [
+export const STUDENT_NAVIGATION: NavigationItem[] = [
   {
-    id: 'dashboard',
+    id: 'student-dashboard',
     label: 'Dashboard',
-    path: '/dashboard',
+    path: '/student/dashboard',
     icon: 'LayoutDashboard',
   },
   {
-    id: 'discover',
-    label: 'Discover Students',
-    path: '/discover',
-    icon: 'Compass',
+    id: 'student-pyqs',
+    label: 'PYQs Vault',
+    path: '/student/pyqs',
+    icon: 'FileText',
+    badgeKey: 'pyqs',
   },
   {
-    id: 'groups',
+    id: 'student-resources',
+    label: 'Study Resources',
+    path: '/student/resources',
+    icon: 'FolderOpen',
+    badgeKey: 'resources',
+  },
+  {
+    id: 'student-notes-pool',
+    label: 'Notes Pool',
+    path: '/student/notes-pool',
+    icon: 'StickyNote',
+    badgeKey: 'notesPool',
+  },
+  {
+    id: 'student-subjects',
+    label: 'Subject Discovery',
+    path: '/student/subjects',
+    icon: 'BookOpen',
+  },
+  {
+    id: 'student-groups',
     label: 'Study Groups',
-    path: '/groups',
+    path: '/student/groups',
     icon: 'Users',
   },
   {
-    id: 'requests',
-    label: 'Study Requests',
-    path: '/requests',
-    icon: 'ClipboardList',
-    badgeKey: 'requests',
+    id: 'student-peer-connect',
+    label: 'Smart Peer Connect',
+    path: '/student/peer-connect',
+    icon: 'Sparkles',
   },
   {
-    id: 'tutoring',
+    id: 'student-tutoring',
     label: 'Peer Tutoring',
-    path: '/tutoring',
+    path: '/student/tutoring',
     icon: 'GraduationCap',
     badgeKey: 'tutoring',
   },
   {
-    id: 'matches',
-    label: 'My Matches',
-    path: '/matches',
-    icon: 'Sparkles',
-    badgeKey: 'matches',
-  },
-  {
-    id: 'messages',
-    label: 'Messages',
-    path: '/messages',
-    icon: 'MessageSquare',
-    badgeKey: 'messages',
-  },
-  {
-    id: 'notifications',
+    id: 'student-notifications',
     label: 'Notifications',
-    path: '/notifications',
+    path: '/student/notifications',
     icon: 'Bell',
     badgeKey: 'notifications',
   },
   {
-    id: 'profile',
+    id: 'student-profile',
     label: 'My Profile',
-    path: '/profile',
+    path: '/student/profile',
     icon: 'UserCircle',
   },
   {
-    id: 'settings',
+    id: 'student-settings',
     label: 'Settings',
-    path: '/settings',
+    path: '/student/settings',
     icon: 'Settings',
   },
 ];
+
+export const ADMIN_NAVIGATION: NavigationItem[] = [
+  {
+    id: 'admin-dashboard',
+    label: 'Dashboard',
+    path: '/admin/dashboard',
+    icon: 'LayoutDashboard',
+  },
+  {
+    id: 'admin-students',
+    label: 'Student Management',
+    path: '/admin/students',
+    icon: 'UserCog',
+    badgeKey: 'students',
+    requiredPermission: 'manage_students',
+  },
+  {
+    id: 'admin-admins',
+    label: 'Admin Management',
+    path: '/admin/admins',
+    icon: 'ShieldCheck',
+    badgeKey: 'admins',
+    requiredPermission: 'manage_admins',
+  },
+  {
+    id: 'admin-pyqs',
+    label: 'PYQs Management',
+    path: '/admin/pyqs',
+    icon: 'FileText',
+    badgeKey: 'pyqs',
+    requiredPermission: 'manage_pyqs',
+  },
+  {
+    id: 'admin-resources',
+    label: 'Study Resources',
+    path: '/admin/resources',
+    icon: 'FolderOpen',
+    badgeKey: 'resources',
+    requiredPermission: 'manage_resources',
+  },
+  {
+    id: 'admin-branches',
+    label: 'Branch Management',
+    path: '/admin/branches',
+    icon: 'GitBranch',
+    requiredPermission: 'manage_academics',
+  },
+  {
+    id: 'admin-semesters',
+    label: 'Semester Management',
+    path: '/admin/semesters',
+    icon: 'CalendarRange',
+    requiredPermission: 'manage_academics',
+  },
+  {
+    id: 'admin-subjects',
+    label: 'Subject Management',
+    path: '/admin/subjects',
+    icon: 'Layers',
+    requiredPermission: 'manage_academics',
+  },
+  {
+    id: 'admin-notifications',
+    label: 'Notifications',
+    path: '/admin/notifications',
+    icon: 'Bell',
+    badgeKey: 'notifications',
+  },
+  {
+    id: 'admin-account',
+    label: 'Account Management',
+    path: '/admin/account',
+    icon: 'KeyRound',
+  },
+  {
+    id: 'admin-settings',
+    label: 'Settings',
+    path: '/admin/settings',
+    icon: 'Settings',
+  },
+];
+
+export const MAIN_NAVIGATION: NavigationItem[] = STUDENT_NAVIGATION;

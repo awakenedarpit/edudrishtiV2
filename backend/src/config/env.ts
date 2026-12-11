@@ -1,0 +1,190 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'http://localhost:5173',
+  'http://localhost:4173',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:4173',
+];
+
+export function resolveBackendRoot(): string {
+  let dir = __dirname;
+  for (let i = 0; i < 8; i += 1) {
+    if (fs.existsSync(path.join(dir, 'package.json'))) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return process.cwd();
+}
+
+/**
+ * Loads key=value pairs from `backend/.env` without overwriting existing
+ * `process.env` variables so hosted environments (Render, Railway, ECS, etc.)
+ * always take precedence.
+ */
+export function loadEnvFile(customEnvPath?: string): void {
+  const envPath = customEnvPath || path.join(resolveBackendRoot(), '.env');
+  if (!fs.existsSync(envPath)) return;
+
+  const content = fs.readFileSync(envPath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIndex = line.indexOf('=');
+    if (eqIndex <= 0) continue;
+
+    const key = line.slice(0, eqIndex).trim();
+    if (!key || process.env[key] !== undefined) continue;
+
+    let value = line.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+}
+
+loadEnvFile();
+
+const rawEnvSchema = z.object({
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  DATABASE_URL: z.string().trim().default(''),
+  DATABASE_URL_UNPOOLED: z.string().trim().default(''),
+  AWS_REGION: z.string().trim().min(1).default('us-east-1'),
+  AWS_S3_BUCKET: z.string().trim().min(1).default('edudrishti-dev-documents'),
+  COGNITO_REGION: z.string().trim().min(1).default('us-east-1'),
+  COGNITO_USER_POOL_ID: z.string().trim().min(1).default('us-east-1_blt6qzv6M'),
+  COGNITO_CLIENT_ID: z.string().trim().min(1).default('4cef2pvemeh3a2i8dfcibadum9'),
+  COGNITO_PROVISIONING_ENABLED: z.string().trim().optional(),
+  FRONTEND_ORIGIN: z.string().trim().default('http://localhost:5173'),
+  ALLOWED_ORIGINS: z.string().trim().optional(),
+  ALLOWED_ORIGIN: z.string().trim().optional(),
+  LOCAL_JWT_SECRET: z.string().trim().default(''),
+});
+
+const parsed = rawEnvSchema.safeParse({
+  PORT: process.env.PORT ?? 4000,
+  NODE_ENV: process.env.NODE_ENV || 'development',
+  DATABASE_URL: process.env.DATABASE_URL ?? '',
+  DATABASE_URL_UNPOOLED:
+    process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '',
+  AWS_REGION: process.env.AWS_REGION || 'us-east-1',
+  AWS_S3_BUCKET:
+    process.env.AWS_S3_BUCKET ||
+    process.env.DOCUMENTS_BUCKET ||
+    'edudrishti-dev-documents',
+  COGNITO_REGION:
+    process.env.COGNITO_REGION || process.env.AWS_REGION || 'us-east-1',
+  COGNITO_USER_POOL_ID:
+    process.env.COGNITO_USER_POOL_ID ||
+    process.env.USER_POOL_ID ||
+    'us-east-1_blt6qzv6M',
+  COGNITO_CLIENT_ID:
+    process.env.COGNITO_CLIENT_ID ||
+    process.env.USER_POOL_CLIENT_ID ||
+    '4cef2pvemeh3a2i8dfcibadum9',
+  COGNITO_PROVISIONING_ENABLED: process.env.COGNITO_PROVISIONING_ENABLED,
+  FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || 'http://localhost:5173',
+  ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
+  ALLOWED_ORIGIN: process.env.ALLOWED_ORIGIN,
+  LOCAL_JWT_SECRET: process.env.LOCAL_JWT_SECRET ?? '',
+});
+
+if (!parsed.success) {
+  const issueSummary = parsed.error.issues
+    .map((issue) => `${issue.path.join('.') || 'env'}: ${issue.message}`)
+    .join('; ');
+  throw new Error(`Invalid backend environment configuration: ${issueSummary}`);
+}
+
+const raw = parsed.data;
+
+if (raw.DATABASE_URL && !/^postgres(ql)?:\/\//i.test(raw.DATABASE_URL)) {
+  throw new Error('DATABASE_URL must be a valid PostgreSQL connection URI.');
+}
+
+if (
+  raw.DATABASE_URL_UNPOOLED &&
+  !/^postgres(ql)?:\/\//i.test(raw.DATABASE_URL_UNPOOLED)
+) {
+  throw new Error(
+    'DATABASE_URL_UNPOOLED must be a valid PostgreSQL connection URI.'
+  );
+}
+
+const originValues = [
+  raw.FRONTEND_ORIGIN,
+  raw.ALLOWED_ORIGINS || '',
+  raw.ALLOWED_ORIGIN || '',
+]
+  .join(',')
+  .split(',')
+  .map((item) => item.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+const parsedAllowedOrigins = Array.from(
+  new Set([...originValues, ...DEFAULT_ALLOWED_ORIGINS])
+);
+
+const resolvedLocalJwtSecret =
+  raw.LOCAL_JWT_SECRET || randomBytes(32).toString('hex');
+
+export interface EnvConfig {
+  PORT: number;
+  NODE_ENV: 'development' | 'test' | 'production';
+  DATABASE_URL: string;
+  DATABASE_URL_UNPOOLED: string;
+  AWS_REGION: string;
+  AWS_S3_BUCKET: string;
+  COGNITO_REGION: string;
+  COGNITO_USER_POOL_ID: string;
+  COGNITO_CLIENT_ID: string;
+  COGNITO_PROVISIONING_ENABLED: boolean;
+  FRONTEND_ORIGIN: string;
+  ALLOWED_ORIGINS: string[];
+  LOCAL_JWT_SECRET: string;
+  IS_PRODUCTION: boolean;
+}
+
+export const env: EnvConfig = {
+  PORT: raw.PORT,
+  NODE_ENV: raw.NODE_ENV,
+  DATABASE_URL: raw.DATABASE_URL,
+  DATABASE_URL_UNPOOLED: raw.DATABASE_URL_UNPOOLED || raw.DATABASE_URL,
+  AWS_REGION: raw.AWS_REGION,
+  AWS_S3_BUCKET: raw.AWS_S3_BUCKET,
+  COGNITO_REGION: raw.COGNITO_REGION,
+  COGNITO_USER_POOL_ID: raw.COGNITO_USER_POOL_ID,
+  COGNITO_CLIENT_ID: raw.COGNITO_CLIENT_ID,
+  COGNITO_PROVISIONING_ENABLED: raw.COGNITO_PROVISIONING_ENABLED === 'true',
+  FRONTEND_ORIGIN: raw.FRONTEND_ORIGIN,
+  ALLOWED_ORIGINS: parsedAllowedOrigins,
+  LOCAL_JWT_SECRET: resolvedLocalJwtSecret,
+  IS_PRODUCTION: raw.NODE_ENV === 'production',
+};
+
+export const {
+  PORT,
+  NODE_ENV,
+  DATABASE_URL,
+  DATABASE_URL_UNPOOLED,
+  AWS_REGION,
+  AWS_S3_BUCKET,
+  COGNITO_REGION,
+  COGNITO_USER_POOL_ID,
+  COGNITO_CLIENT_ID,
+  COGNITO_PROVISIONING_ENABLED,
+  FRONTEND_ORIGIN,
+  ALLOWED_ORIGINS,
+  LOCAL_JWT_SECRET,
+} = env;

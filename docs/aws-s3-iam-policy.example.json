@@ -1,0 +1,40 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListEduDrishtiDocumentPrefixesOnly",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::edudrishti-dev-documents",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "pyqs/*",
+            "study-resources/*",
+            "notes-pool/*",
+            "group-attachments/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ObjectReadWriteDeleteInVaultPrefixes",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:HeadObject",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::edudrishti-dev-documents/pyqs/*",
+        "arn:aws:s3:::edudrishti-dev-documents/study-resources/*",
+        "arn:aws:s3:::edudrishti-dev-documents/notes-pool/*",
+        "arn:aws:s3:::edudrishti-dev-documents/group-attachments/*"
+      ]
+    }
+  ]
+}

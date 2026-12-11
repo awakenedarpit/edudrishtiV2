@@ -1,0 +1,1066 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  EduDrishti AWS Serverless Academic Vault & Collaboration Platform
+  (Cognito Admin-Only Auth, API Gateway HTTP v2, Lambda, DynamoDB, S3, CloudFront OAC, SES, CloudWatch)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: Amplify / CloudFront origin allowed by API Gateway and S3 CORS (set to your exact https://*.amplifyapp.com or CloudFront URL in production)
+  SesSenderEmail:
+    Type: String
+    Default: ''
+    Description: Verified Amazon SES sender email for student onboarding invitations (optional)
+  AppLoginUrl:
+    Type: String
+    Default: ''
+    Description: Public login URL included in student invitation emails
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref EduDrishtiUsersTable
+        ACADEMICS_TABLE: !Ref EduDrishtiAcademicsTable
+        PYQS_TABLE: !Ref EduDrishtiPYQsTable
+        RESOURCES_TABLE: !Ref EduDrishtiResourcesTable
+        COLLABORATION_TABLE: !Ref EduDrishtiCollaborationTable
+        AUDIT_TABLE: !Ref EduDrishtiAuditLogsTable
+        DOCUMENTS_BUCKET: !Ref EduDrishtiDocumentsBucket
+        USER_POOL_ID: !Ref EduDrishtiUserPool
+        SES_SENDER_EMAIL: !Ref SesSenderEmail
+        APP_LOGIN_URL: !Ref AppLoginUrl
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+Resources:
+  # ===========================================================================
+  # 1. AMAZON COGNITO (Admin-Only Provisioning — No Public Registration)
+  # ===========================================================================
+  EduDrishtiUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub edudrishti-users-${Environment}
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        UnusedAccountValidityDays: 14
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      UsernameConfiguration:
+        CaseSensitive: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 14
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: role
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+          StringAttributeConstraints:
+            MinLength: '1'
+            MaxLength: '32'
+        - Name: memberId
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+          StringAttributeConstraints:
+            MinLength: '1'
+            MaxLength: '64'
+        - Name: branch
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+          StringAttributeConstraints:
+            MinLength: '1'
+            MaxLength: '64'
+
+  EduDrishtiUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub edudrishti-web-client-${Environment}
+      UserPoolId: !Ref EduDrishtiUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      ReadAttributes:
+        - email
+        - email_verified
+        - name
+        - custom:role
+        - custom:memberId
+        - custom:branch
+      WriteAttributes:
+        - name
+
+  SuperAdminUserPoolGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: SUPER_ADMIN
+      Description: Full platform and administrator governance privileges
+      Precedence: 1
+      UserPoolId: !Ref EduDrishtiUserPool
+
+  AdminUserPoolGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: ADMIN
+      Description: Academic, student, PYQ, and resource management privileges
+      Precedence: 2
+      UserPoolId: !Ref EduDrishtiUserPool
+
+  StudentUserPoolGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: STUDENT
+      Description: Authenticated student portal access
+      Precedence: 10
+      UserPoolId: !Ref EduDrishtiUserPool
+
+  # ===========================================================================
+  # 2. AMAZON DYNAMODB TABLES
+  # ===========================================================================
+  EduDrishtiUsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub EduDrishtiUsers-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+        - AttributeName: memberId
+          AttributeType: S
+        - AttributeName: role
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: MemberIdIndex
+          KeySchema:
+            - AttributeName: memberId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: RoleIndex
+          KeySchema:
+            - AttributeName: role
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  EduDrishtiAcademicsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub EduDrishtiAcademics-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: entityType
+          AttributeType: S
+        - AttributeName: entityId
+          AttributeType: S
+        - AttributeName: branchCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: entityType
+          KeyType: HASH
+        - AttributeName: entityId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: BranchCodeIndex
+          KeySchema:
+            - AttributeName: branchCode
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  EduDrishtiPYQsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub EduDrishtiPYQs-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: pyqId
+          AttributeType: S
+        - AttributeName: branchSem
+          AttributeType: S
+        - AttributeName: academicYear
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pyqId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: BranchSemYearIndex
+          KeySchema:
+            - AttributeName: branchSem
+              KeyType: HASH
+            - AttributeName: academicYear
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  EduDrishtiResourcesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub EduDrishtiResources-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: resourceId
+          AttributeType: S
+        - AttributeName: subjectId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: resourceId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: SubjectCreatedIndex
+          KeySchema:
+            - AttributeName: subjectId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  EduDrishtiCollaborationTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub EduDrishtiCollaboration-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: itemType
+          AttributeType: S
+        - AttributeName: itemId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: itemType
+          KeyType: HASH
+        - AttributeName: itemId
+          KeyType: RANGE
+
+  EduDrishtiAuditLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub EduDrishtiAuditLogs-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: logBucket
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: logBucket
+          KeyType: HASH
+        - AttributeName: createdAt
+          KeyType: RANGE
+
+  # ===========================================================================
+  # 3. AMAZON S3 (Private Academic Documents Vault + Frontend OAC Origin)
+  # ===========================================================================
+  EduDrishtiDocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub edudrishti-documents-${Environment}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - HEAD
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            ExposedHeaders:
+              - ETag
+              - Content-Disposition
+            MaxAge: 3600
+
+  EduDrishtiFrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub edudrishti-frontend-${Environment}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # ===========================================================================
+  # 4. AMAZON CLOUDFRONT (Edge Delivery with Origin Access Control)
+  # ===========================================================================
+  EduDrishtiOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub edudrishti-oac-${Environment}
+        Description: OAC for EduDrishti private frontend S3 origin
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  EduDrishtiCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Comment: !Sub EduDrishti SPA Edge Distribution (${Environment})
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt EduDrishtiFrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt EduDrishtiOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+
+  EduDrishtiFrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EduDrishtiFrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${EduDrishtiFrontendBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${EduDrishtiCloudFrontDistribution}
+
+  # ===========================================================================
+  # 5. AMAZON API GATEWAY HTTP API v2 (Cognito JWT Authorizer)
+  # ===========================================================================
+  EduDrishtiHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        MaxAge: 600
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${EduDrishtiUserPool}
+              audience:
+                - !Ref EduDrishtiUserPoolClient
+
+  # ===========================================================================
+  # 6. AWS LAMBDA FUNCTIONS + LEAST-PRIVILEGE IAM + CLOUDWATCH LOG GROUPS
+  # ===========================================================================
+  AuthFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-auth-${Environment}
+      RetentionInDays: 30
+
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AuthFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-auth-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/auth.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/EmailIndex
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+      Events:
+        GetMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /auth/me
+            Method: GET
+        UpdateProfilePatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /auth/profile
+            Method: PATCH
+        UpdateProfilePut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /auth/profile
+            Method: PUT
+
+  AdminUsersFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-admin-users-${Environment}
+      RetentionInDays: 30
+
+  AdminUsersFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AdminUsersFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-admin-users-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/adminUsers.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/*
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminCreateUser
+                - cognito-idp:AdminAddUserToGroup
+                - cognito-idp:AdminRemoveUserFromGroup
+                - cognito-idp:AdminEnableUser
+                - cognito-idp:AdminDisableUser
+                - cognito-idp:AdminUpdateUserAttributes
+                - cognito-idp:AdminGetUser
+              Resource:
+                - !GetAtt EduDrishtiUserPool.Arn
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+              Resource: '*'
+      Events:
+        ListStudents:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/students
+            Method: GET
+        CreateStudent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/students
+            Method: POST
+        UpdateStudentPatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/students/{userId}
+            Method: PATCH
+        UpdateStudentPut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/students/{userId}
+            Method: PUT
+        ListAdmins:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/admins
+            Method: GET
+        CreateAdmin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/admins
+            Method: POST
+        UpdateAdminPatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/admins/{userId}
+            Method: PATCH
+        UpdateAdminPut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/admins/{userId}
+            Method: PUT
+
+  AcademicsFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-academics-${Environment}
+      RetentionInDays: 30
+
+  AcademicsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AcademicsFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-academics-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/academics.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/EmailIndex
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiAcademicsTable.Arn
+                - !Sub ${EduDrishtiAcademicsTable.Arn}/index/*
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+      Events:
+        GetBranches:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/branches
+            Method: GET
+        CreateBranch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/branches
+            Method: POST
+        UpdateBranch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/branches/{id}
+            Method: PATCH
+        DeleteBranch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/branches/{id}
+            Method: DELETE
+        GetSemesters:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/semesters
+            Method: GET
+        CreateSemester:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/semesters
+            Method: POST
+        UpdateSemester:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/semesters/{id}
+            Method: PATCH
+        DeleteSemester:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/semesters/{id}
+            Method: DELETE
+        GetSubjects:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/subjects
+            Method: GET
+        CreateSubject:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/subjects
+            Method: POST
+        UpdateSubject:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/subjects/{id}
+            Method: PATCH
+        DeleteSubject:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /academics/subjects/{id}
+            Method: DELETE
+
+  PyqsFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-pyqs-${Environment}
+      RetentionInDays: 30
+
+  PyqsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: PyqsFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-pyqs-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/pyqs.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/EmailIndex
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt EduDrishtiPYQsTable.Arn
+                - !Sub ${EduDrishtiPYQsTable.Arn}/index/*
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource:
+                - !Sub ${EduDrishtiDocumentsBucket.Arn}/pyqs/*
+      Events:
+        ListPyqs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /pyqs
+            Method: GET
+        CreatePyqUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /pyqs/upload-url
+            Method: POST
+        CreatePyq:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /pyqs
+            Method: POST
+        UpdatePyq:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /pyqs/{pyqId}
+            Method: PATCH
+        DeletePyq:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /pyqs/{pyqId}
+            Method: DELETE
+        GetPyqDownloadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /pyqs/{pyqId}/download-url
+            Method: GET
+
+  ResourcesFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-resources-${Environment}
+      RetentionInDays: 30
+
+  ResourcesFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ResourcesFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-resources-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/resources.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/EmailIndex
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt EduDrishtiResourcesTable.Arn
+                - !Sub ${EduDrishtiResourcesTable.Arn}/index/*
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource:
+                - !Sub ${EduDrishtiDocumentsBucket.Arn}/resources/*
+      Events:
+        ListResources:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /resources
+            Method: GET
+        CreateResourceUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /resources/upload-url
+            Method: POST
+        CreateResource:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /resources
+            Method: POST
+        UpdateResource:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /resources/{resourceId}
+            Method: PATCH
+        DeleteResource:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /resources/{resourceId}
+            Method: DELETE
+        GetResourceDownloadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /resources/{resourceId}/download-url
+            Method: GET
+
+  CollaborationFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-collaboration-${Environment}
+      RetentionInDays: 30
+
+  CollaborationFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: CollaborationFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-collaboration-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/collaboration.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/EmailIndex
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiCollaborationTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+      Events:
+        ListGroups:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /groups
+            Method: GET
+        CreateGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /groups
+            Method: POST
+        JoinGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /groups/{groupId}/join
+            Method: POST
+        LeaveGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /groups/{groupId}/leave
+            Method: POST
+        ListTutors:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /tutors
+            Method: GET
+        UpsertTutor:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /tutors
+            Method: POST
+        ListTutorRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /tutors/requests
+            Method: GET
+        CreateTutorRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /tutors/requests
+            Method: POST
+        RespondTutorRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /tutors/requests/{requestId}
+            Method: PATCH
+
+  DashboardFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/edudrishti-dashboard-${Environment}
+      RetentionInDays: 30
+
+  DashboardFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DashboardFunctionLogGroup
+    Properties:
+      FunctionName: !Sub edudrishti-dashboard-${Environment}
+      CodeUri: ../backend
+      Handler: dist/src/handlers/dashboard.handler
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt EduDrishtiUsersTable.Arn
+                - !Sub ${EduDrishtiUsersTable.Arn}/index/*
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt EduDrishtiAcademicsTable.Arn
+                - !GetAtt EduDrishtiCollaborationTable.Arn
+                - !GetAtt EduDrishtiAuditLogsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt EduDrishtiPYQsTable.Arn
+                - !GetAtt EduDrishtiResourcesTable.Arn
+      Events:
+        AdminDashboard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /dashboard/admin
+            Method: GET
+        StudentDashboard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /dashboard/student
+            Method: GET
+        AuditLogs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /admin/audit-logs
+            Method: GET
+
+Outputs:
+  ApiGatewayUrl:
+    Description: API Gateway HTTP API v2 base URL
+    Value: !Sub https://${EduDrishtiHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref EduDrishtiUserPool
+  UserPoolClientId:
+    Description: Cognito App Client ID (no client secret)
+    Value: !Ref EduDrishtiUserPoolClient
+  DocumentsBucketName:
+    Description: Private S3 Bucket for PYQs and Study Resources
+    Value: !Ref EduDrishtiDocumentsBucket
+  FrontendBucketName:
+    Description: Private S3 Bucket for CloudFront SPA delivery
+    Value: !Ref EduDrishtiFrontendBucket
+  CloudFrontDomain:
+    Description: CloudFront Distribution Domain Name
+    Value: !Sub https://${EduDrishtiCloudFrontDistribution.DomainName}
+  UsersTableName:
+    Value: !Ref EduDrishtiUsersTable
+  AcademicsTableName:
+    Value: !Ref EduDrishtiAcademicsTable
+  PyqsTableName:
+    Value: !Ref EduDrishtiPYQsTable
+  ResourcesTableName:
+    Value: !Ref EduDrishtiResourcesTable
+  CollaborationTableName:
+    Value: !Ref EduDrishtiCollaborationTable
+  AuditLogsTableName:
+    Value: !Ref EduDrishtiAuditLogsTable
