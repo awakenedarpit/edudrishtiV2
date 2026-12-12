@@ -2366,6 +2366,52 @@ async function attemptSilentTokenRefresh(): Promise<string | null> {
   return inFlightTokenRefresh;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const LONG_REQUEST_TIMEOUT_MS = 45_000;
+const STATIC_LOOKUP_TTL_MS = 5 * 60 * 1000;
+
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
+
+interface StaticCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const staticLookupCache = new Map<string, StaticCacheEntry<unknown>>();
+
+function getCachedLookup<T>(key: string): T | undefined {
+  const entry = staticLookupCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    staticLookupCache.delete(key);
+    return undefined;
+  }
+  return entry.value as T;
+}
+
+function setCachedLookup<T>(key: string, value: T): T {
+  staticLookupCache.set(key, {
+    value,
+    expiresAt: Date.now() + STATIC_LOOKUP_TTL_MS,
+  });
+  return value;
+}
+
+function invalidateLookupCache(prefix: string): void {
+  for (const key of staticLookupCache.keys()) {
+    if (key === prefix || key.startsWith(`${prefix}:`)) {
+      staticLookupCache.delete(key);
+    }
+  }
+}
+
+function getRequestTimeoutMs(path: string): number {
+  if (path.includes('/chat/') || path.includes('/assessments/generate')) {
+    return LONG_REQUEST_TIMEOUT_MS;
+  }
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
+
 async function request<T>(
   path: string,
   options: {
@@ -2417,84 +2463,133 @@ async function request<T>(
     headers['Content-Type'] = 'application/json';
   }
 
+  const method = options.method ?? 'GET';
   const targetUrl = `${baseUrl}${buildV1Path(path)}`;
-  const response = await fetch(targetUrl, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const dedupKey =
+    method === 'GET' && !options._retriedAfterRefresh
+      ? `${targetUrl}::${token ?? ''}`
+      : null;
 
-  const text = await response.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
+  if (dedupKey) {
+    const inFlight = inFlightGetRequests.get(dedupKey);
+    if (inFlight) {
+      return inFlight as Promise<T>;
     }
   }
 
-  const isEnvelopeError = Boolean(
-    parsed &&
-      typeof parsed === 'object' &&
-      'success' in parsed &&
-      (parsed as { success?: unknown }).success === false
-  );
+  const executeRequest = async (): Promise<T> => {
+    const timeoutMs = getRequestTimeoutMs(path);
+    const controller = new AbortController();
+    const timeoutId = globalThis.setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
 
-  if (!response.ok || isEnvelopeError) {
-    const errBody = (parsed && typeof parsed === 'object' ? parsed : {}) as RawErrorBody;
-    const detailObj = (
-      errBody.details && typeof errBody.details === 'object' ? errBody.details : {}
-    ) as RawErrorDetails;
-    const code =
-      errBody.code ??
-      (typeof errBody.error === 'string' && /^[A-Z0-9_]+$/.test(errBody.error)
-        ? errBody.error
-        : `HTTP_${response.status}`);
-    const message =
-      errBody.message ||
-      (typeof errBody.error === 'string' && errBody.error !== code ? errBody.error : '') ||
-      (typeof parsed === 'string' && parsed) ||
-      `Request failed with status ${response.status}`;
-    const apiError = new ApiClientError(
-      message,
-      response.status,
-      code,
-      errBody.details,
-      errBody.requiredPortal ?? detailObj.requiredPortal,
-      errBody.actualRole ?? detailObj.actualRole
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(targetUrl, {
+        method,
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+      text = await response.text();
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        throw new ApiClientError(
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s. Please try again.`,
+          408,
+          'REQUEST_TIMEOUT'
+        );
+      }
+      throw err;
+    } finally {
+      globalThis.clearTimeout(timeoutId);
+    }
+
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+
+    const isEnvelopeError = Boolean(
+      parsed &&
+        typeof parsed === 'object' &&
+        'success' in parsed &&
+        (parsed as { success?: unknown }).success === false
     );
 
-    if (!options.skipAuth && response.status === 401) {
-      if (!options._retriedAfterRefresh) {
-        const refreshedToken = await attemptSilentTokenRefresh();
-        if (refreshedToken) {
-          return request<T>(path, {
-            ...options,
-            idToken: refreshedToken,
-            _retriedAfterRefresh: true,
-          });
+    if (!response.ok || isEnvelopeError) {
+      const errBody = (parsed && typeof parsed === 'object' ? parsed : {}) as RawErrorBody;
+      const detailObj = (
+        errBody.details && typeof errBody.details === 'object' ? errBody.details : {}
+      ) as RawErrorDetails;
+      const code =
+        errBody.code ??
+        (typeof errBody.error === 'string' && /^[A-Z0-9_]+$/.test(errBody.error)
+          ? errBody.error
+          : `HTTP_${response.status}`);
+      const message =
+        errBody.message ||
+        (typeof errBody.error === 'string' && errBody.error !== code ? errBody.error : '') ||
+        (typeof parsed === 'string' && parsed) ||
+        `Request failed with status ${response.status}`;
+      const apiError = new ApiClientError(
+        message,
+        response.status,
+        code,
+        errBody.details,
+        errBody.requiredPortal ?? detailObj.requiredPortal,
+        errBody.actualRole ?? detailObj.actualRole
+      );
+
+      if (!options.skipAuth && response.status === 401) {
+        if (!options._retriedAfterRefresh) {
+          const refreshedToken = await attemptSilentTokenRefresh();
+          if (refreshedToken) {
+            return request<T>(path, {
+              ...options,
+              idToken: refreshedToken,
+              _retriedAfterRefresh: true,
+            });
+          }
         }
+        if (!options.suppressUnauthorizedHandler) {
+          unauthorizedHandler?.(apiError);
+        }
+      } else if (
+        !options.skipAuth &&
+        response.status === 403 &&
+        !options.suppressForbiddenHandler
+      ) {
+        forbiddenHandler?.(apiError);
       }
-      if (!options.suppressUnauthorizedHandler) {
-        unauthorizedHandler?.(apiError);
-      }
-    } else if (
-      !options.skipAuth &&
-      response.status === 403 &&
-      !options.suppressForbiddenHandler
-    ) {
-      forbiddenHandler?.(apiError);
+
+      throw apiError;
     }
 
-    throw apiError;
+    if (isSuccessEnvelope<T>(parsed)) {
+      return parsed.data;
+    }
+
+    return parsed as T;
+  };
+
+  if (!dedupKey) {
+    return executeRequest();
   }
 
-  if (isSuccessEnvelope<T>(parsed)) {
-    return parsed.data;
+  const executionPromise = executeRequest();
+  inFlightGetRequests.set(dedupKey, executionPromise);
+  try {
+    return await executionPromise;
+  } finally {
+    inFlightGetRequests.delete(dedupKey);
   }
-
-  return parsed as T;
 }
 
 export const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
@@ -3158,11 +3253,13 @@ export const apiClient = {
 
   // Academics: Years, Branches, Semesters, Subjects
   async listAcademicYears(idToken?: string): Promise<AcademicYearItem[]> {
+    const cached = getCachedLookup<AcademicYearItem[]>('academicYears');
+    if (cached) return cached;
     const res = await request<
       AcademicYearItem[] | { years?: AcademicYearItem[]; academicYears?: AcademicYearItem[] }
     >('/academics/years', { idToken });
-    if (Array.isArray(res)) return res;
-    return res.years ?? res.academicYears ?? [];
+    const list = Array.isArray(res) ? res : res.years ?? res.academicYears ?? [];
+    return setCachedLookup('academicYears', list);
   },
 
   async createAcademicYear(
@@ -3173,6 +3270,7 @@ export const apiClient = {
       '/academics/years',
       { method: 'POST', body: payload, idToken }
     );
+    invalidateLookupCache('academicYears');
     if ('year' in res && res.year) return res.year;
     if ('academicYear' in res && res.academicYear) return res.academicYear;
     return res as AcademicYearItem;
@@ -3187,6 +3285,7 @@ export const apiClient = {
       `/academics/years/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: payload, idToken }
     );
+    invalidateLookupCache('academicYears');
     if ('year' in res && res.year) return res.year;
     if ('academicYear' in res && res.academicYear) return res.academicYear;
     return res as AcademicYearItem;
@@ -3197,14 +3296,18 @@ export const apiClient = {
       method: 'DELETE',
       idToken,
     });
+    invalidateLookupCache('academicYears');
   },
 
   async listBranches(idToken?: string): Promise<BranchItem[]> {
+    const cached = getCachedLookup<BranchItem[]>('branches');
+    if (cached) return cached;
     const res = await request<BranchItem[] | { branches: BranchItem[] }>(
       '/academics/branches',
       { idToken }
     );
-    return Array.isArray(res) ? res : res.branches ?? [];
+    const list = Array.isArray(res) ? res : res.branches ?? [];
+    return setCachedLookup('branches', list);
   },
 
   async createBranch(payload: CreateBranchPayload, idToken?: string): Promise<BranchItem> {
@@ -3213,6 +3316,7 @@ export const apiClient = {
       body: payload,
       idToken,
     });
+    invalidateLookupCache('branches');
     return 'branch' in res ? res.branch : res;
   },
 
@@ -3225,6 +3329,7 @@ export const apiClient = {
       `/academics/branches/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: payload, idToken }
     );
+    invalidateLookupCache('branches');
     return 'branch' in res ? res.branch : res;
   },
 
@@ -3233,14 +3338,18 @@ export const apiClient = {
       method: 'DELETE',
       idToken,
     });
+    invalidateLookupCache('branches');
   },
 
   async listSemesters(idToken?: string): Promise<SemesterItem[]> {
+    const cached = getCachedLookup<SemesterItem[]>('semesters');
+    if (cached) return cached;
     const res = await request<SemesterItem[] | { semesters: SemesterItem[] }>(
       '/academics/semesters',
       { idToken }
     );
-    return Array.isArray(res) ? res : res.semesters ?? [];
+    const list = Array.isArray(res) ? res : res.semesters ?? [];
+    return setCachedLookup('semesters', list);
   },
 
   async createSemester(
@@ -3251,6 +3360,7 @@ export const apiClient = {
       '/academics/semesters',
       { method: 'POST', body: payload, idToken }
     );
+    invalidateLookupCache('semesters');
     return 'semester' in res ? res.semester : res;
   },
 
@@ -3263,6 +3373,7 @@ export const apiClient = {
       `/academics/semesters/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: payload, idToken }
     );
+    invalidateLookupCache('semesters');
     return 'semester' in res ? res.semester : res;
   },
 
@@ -3271,17 +3382,21 @@ export const apiClient = {
       method: 'DELETE',
       idToken,
     });
+    invalidateLookupCache('semesters');
   },
 
   async listSubjects(
     params?: { branchId?: string; semesterNumber?: number; search?: string },
     idToken?: string
   ): Promise<SubjectItem[]> {
+    const cacheKey = `subjects:${buildQuery(params)}`;
+    const cached = getCachedLookup<SubjectItem[]>(cacheKey);
+    if (cached) return cached;
     const res = await request<
       Record<string, unknown>[] | { subjects: Record<string, unknown>[] }
     >(`/academics/subjects${buildQuery(params)}`, { idToken });
     const list = Array.isArray(res) ? res : res.subjects ?? [];
-    return list.map(mapRawSubject);
+    return setCachedLookup(cacheKey, list.map(mapRawSubject));
   },
 
   async createSubject(payload: CreateSubjectPayload, idToken?: string): Promise<SubjectItem> {
@@ -3292,6 +3407,7 @@ export const apiClient = {
       body: payload,
       idToken,
     });
+    invalidateLookupCache('subjects');
     const raw =
       'subject' in res && res.subject
         ? (res.subject as Record<string, unknown>)
@@ -3311,6 +3427,7 @@ export const apiClient = {
       body: payload,
       idToken,
     });
+    invalidateLookupCache('subjects');
     const raw =
       'subject' in res && res.subject
         ? (res.subject as Record<string, unknown>)
@@ -3323,6 +3440,7 @@ export const apiClient = {
       method: 'DELETE',
       idToken,
     });
+    invalidateLookupCache('subjects');
   },
 
   // Generic S3 3-Step File Pipeline (/api/v1/files)

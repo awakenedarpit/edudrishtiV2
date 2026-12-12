@@ -126,6 +126,7 @@ export interface AppContextValue {
   // Auth
   isAuthenticated: boolean;
   authLoading: boolean;
+  isHydratingWorkspace: boolean;
   authError: string | null;
   portalUnauthorized: PortalUnauthorizedInfo | null;
   accountDeactivatedMessage: string | null;
@@ -564,7 +565,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [awsStatus.missingVars, isSandboxMode]);
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [authLoading, setAuthLoading] = useState<boolean>(() => !isSandboxMode);
+  const hasOidcCallbackParamsInUrl = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.has('code') || params.has('error');
+  }, []);
+  const [authLoading, setAuthLoading] = useState<boolean>(
+    () =>
+      !isSandboxMode &&
+      (Boolean(
+        cognitoAuth.getActiveAuthToken() ||
+          cognitoAuth.getStoredSession() ||
+          hasStoredCognitoRefreshToken()
+      ) ||
+        hasOidcCallbackParamsInUrl)
+  );
+  const [isHydratingWorkspace, setIsHydratingWorkspace] = useState<boolean>(false);
   const [settledOidcToken, setSettledOidcToken] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [portalUnauthorized, setPortalUnauthorized] =
@@ -863,6 +879,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const hydrateAwsWorkspace = useCallback(
     async (user: AuthUser, idToken?: string) => {
       isHydratingWorkspaceRef.current = true;
+      setIsHydratingWorkspace(true);
       try {
         const isAdminUser = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN';
         const [
@@ -911,6 +928,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (myTutor) {
           user.tutorProfile = myTutor;
           user.isTutor = myTutor.isAvailable;
+          setCurrentUser((prev) =>
+            prev.id === user.id
+              ? { ...prev, tutorProfile: myTutor, isTutor: myTutor.isAvailable }
+              : prev
+          );
         }
         if (tutorData.requests) {
           setTutoringRequests(tutorData.requests);
@@ -1005,6 +1027,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       } finally {
         isHydratingWorkspaceRef.current = false;
+        setIsHydratingWorkspace(false);
       }
     },
     []
@@ -1247,14 +1270,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        await hydrateAwsWorkspace(user);
         if (!cancelled) {
           sessionExpiredHandledRef.current = false;
           setCurrentUser(user);
           setIsAuthenticated(true);
+          setAuthLoading(false);
           setPortalUnauthorized(null);
           setAccountDeactivatedMessage(null);
           setAuthError(null);
+          void hydrateAwsWorkspace(user).catch((hydrateErr) => {
+            console.warn('Background workspace hydration failed:', hydrateErr);
+          });
         }
       } catch (err) {
         if (cancelled) return;
@@ -1425,12 +1451,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
             throw new Error(msg);
           }
 
-          await hydrateAwsWorkspace(user);
           sessionExpiredHandledRef.current = false;
           setCurrentUser(user);
           setIsAuthenticated(true);
+          setAuthLoading(false);
           setPendingChallenge(null);
           addToast(`Welcome back, ${user.name}.`, 'success');
+          void hydrateAwsWorkspace(user).catch((hydrateErr) => {
+            console.warn('Background workspace hydration failed:', hydrateErr);
+          });
           return 'AUTHENTICATED';
         } catch (err) {
           if (err instanceof ApiClientError) {
@@ -1592,12 +1621,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setAccountDeactivatedMessage(msg);
             throw new Error(msg);
           }
-          await hydrateAwsWorkspace(user);
           sessionExpiredHandledRef.current = false;
           setCurrentUser(user);
           setIsAuthenticated(true);
+          setAuthLoading(false);
           setPendingChallenge(null);
           addToast('Password updated and workspace unlocked.', 'success');
+          void hydrateAwsWorkspace(user).catch((hydrateErr) => {
+            console.warn('Background workspace hydration failed:', hydrateErr);
+          });
         } catch (err) {
           if (err instanceof ApiClientError) {
             if (err.code === 'ACCOUNT_DEACTIVATED') {
@@ -4902,14 +4934,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
 
     const intervalId = window.setInterval(() => {
-      void syncUnreadNotifications();
-    }, 30_000);
+      if (!document.hidden) {
+        void syncUnreadNotifications();
+      }
+    }, 60_000);
+
+    let focusDebounceTimer: number | undefined;
+    const scheduleFocusSync = () => {
+      if (focusDebounceTimer !== undefined) {
+        window.clearTimeout(focusDebounceTimer);
+      }
+      focusDebounceTimer = window.setTimeout(() => {
+        focusDebounceTimer = undefined;
+        if (!document.hidden) {
+          void syncUnreadNotifications();
+        }
+      }, 2000);
+    };
+
     const handleFocus = () => {
-      void syncUnreadNotifications();
+      scheduleFocusSync();
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void syncUnreadNotifications();
+        scheduleFocusSync();
       }
     };
 
@@ -4917,6 +4965,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.clearInterval(intervalId);
+      if (focusDebounceTimer !== undefined) {
+        window.clearTimeout(focusDebounceTimer);
+      }
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
@@ -5117,7 +5168,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     !portalUnauthorized &&
     !accountDeactivatedMessage;
   const effectiveAuthLoading =
-    !isSandboxMode && (authLoading || oidcIsLoading || oidcSyncPending);
+    !isSandboxMode &&
+    (authLoading || (hasOidcCallbackParamsInUrl && oidcIsLoading) || oidcSyncPending);
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -5126,6 +5178,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       sandboxNotice,
       isAuthenticated,
       authLoading: effectiveAuthLoading,
+      isHydratingWorkspace,
       authError,
       portalUnauthorized,
       accountDeactivatedMessage,
@@ -5262,6 +5315,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       sandboxNotice,
       isAuthenticated,
       effectiveAuthLoading,
+      isHydratingWorkspace,
       authError,
       portalUnauthorized,
       accountDeactivatedMessage,

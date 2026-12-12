@@ -107,6 +107,90 @@ export class JwtAuthError extends Error {
 export const LOCAL_JWT_ISSUER = 'edudrishti-local';
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const JWKS_MIN_REFRESH_INTERVAL_MS = 30 * 1000;
+const AUTH_CACHE_MAX_ENTRIES = 500;
+const AUTH_USER_CACHE_TTL_MS = 20_000;
+const REVOKED_TOKEN_CACHE_TTL_MS = 15_000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+class BoundedTtlCache<T> {
+  private readonly store = new Map<string, CacheEntry<T>>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  get(key: string): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+    // Refresh insertion order for LRU eviction
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T, ttlMs: number): void {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, {
+      value,
+      expiresAt: Date.now() + ttlMs,
+    });
+  }
+
+  deleteWhere(predicate: (value: T, key: string) => boolean): void {
+    for (const [key, entry] of this.store.entries()) {
+      if (predicate(entry.value, key)) {
+        this.store.delete(key);
+      }
+    }
+  }
+
+  clear(): void {
+    this.store.clear();
+  }
+}
+
+const authUserCache = new BoundedTtlCache<AuthenticatedUser>(AUTH_CACHE_MAX_ENTRIES);
+const revokedTokenCache = new BoundedTtlCache<boolean>(AUTH_CACHE_MAX_ENTRIES);
+
+export function invalidateAuthUserCache(userIdOrSub?: string): void {
+  if (!userIdOrSub) {
+    authUserCache.clear();
+    return;
+  }
+  const target = userIdOrSub.trim();
+  if (!target) {
+    authUserCache.clear();
+    return;
+  }
+  const targetLower = target.toLowerCase();
+  authUserCache.deleteWhere(
+    (user, key) =>
+      key === `sub:${target}` ||
+      key === `email:${targetLower}` ||
+      user.id === target ||
+      user.userId === target ||
+      user.cognitoSub === target ||
+      user.email.toLowerCase() === targetLower
+  );
+}
+
+export function markTokenRevokedInCache(tokenKey: string): void {
+  if (!tokenKey) return;
+  revokedTokenCache.set(tokenKey, true, REVOKED_TOKEN_CACHE_TTL_MS);
+}
 
 interface JwksCacheState {
   keys: Map<string, KeyObject>;
@@ -360,12 +444,18 @@ function verifyHs256Signature(signingInput: string, signatureBuf: Buffer): void 
 }
 
 async function isTokenRevoked(tokenKey: string): Promise<boolean> {
+  const cached = revokedTokenCache.get(tokenKey);
+  if (cached !== undefined) {
+    return cached;
+  }
   const nowMs = Date.now();
   const result = await query<{ token_key: string }>(
     'SELECT token_key FROM revoked_tokens WHERE token_key = $1 AND expires_at_ms > $2 LIMIT 1',
     [tokenKey, nowMs]
   );
-  return (result.rowCount ?? 0) > 0;
+  const revoked = (result.rowCount ?? 0) > 0;
+  revokedTokenCache.set(tokenKey, revoked, REVOKED_TOKEN_CACHE_TTL_MS);
+  return revoked;
 }
 
 export async function revokeToken(
@@ -381,6 +471,7 @@ export async function revokeToken(
            expires_at_ms = GREATEST(revoked_tokens.expires_at_ms, EXCLUDED.expires_at_ms)`,
     [tokenKey, userId ?? null, expiresAtMs]
   );
+  markTokenRevokedInCache(tokenKey);
 }
 
 export function tryExtractRevocationInfo(token: string): {
@@ -446,7 +537,7 @@ export async function verifyChallengeToken(token: string): Promise<{
   return { claims, tokenKey, expiresAtMs };
 }
 
-export async function verifyJwtToken(token: string): Promise<{
+async function verifyJwtSignatureAndClaims(token: string): Promise<{
   claims: JwtClaims;
   provider: 'cognito' | 'local';
   tokenKey: string;
@@ -473,9 +564,6 @@ export async function verifyJwtToken(token: string): Promise<{
 
     const expiresAtMs = assertTimeClaims(claims);
     const tokenKey = getTokenKey(token, claims);
-    if (await isTokenRevoked(tokenKey)) {
-      throw new JwtAuthError('Token has been revoked.', 'TOKEN_REVOKED', 401);
-    }
 
     return { claims, provider: 'local', tokenKey, expiresAtMs };
   }
@@ -534,14 +622,24 @@ export async function verifyJwtToken(token: string): Promise<{
 
     const expiresAtMs = assertTimeClaims(claims);
     const tokenKey = getTokenKey(token, claims);
-    if (await isTokenRevoked(tokenKey)) {
-      throw new JwtAuthError('Token has been revoked.', 'TOKEN_REVOKED', 401);
-    }
 
     return { claims, provider: 'cognito', tokenKey, expiresAtMs };
   }
 
   throw new JwtAuthError('Unsupported JWT algorithm.', 'UNSUPPORTED_ALG', 401);
+}
+
+export async function verifyJwtToken(token: string): Promise<{
+  claims: JwtClaims;
+  provider: 'cognito' | 'local';
+  tokenKey: string;
+  expiresAtMs: number;
+}> {
+  const verified = await verifyJwtSignatureAndClaims(token);
+  if (await isTokenRevoked(verified.tokenKey)) {
+    throw new JwtAuthError('Token has been revoked.', 'TOKEN_REVOKED', 401);
+  }
+  return verified;
 }
 
 interface DbUserRow {
@@ -630,6 +728,12 @@ async function findAuthoritativeUser(
     return null;
   }
 
+  const cacheKey = sub ? `sub:${sub}` : `email:${email}`;
+  const cached = authUserCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   if (sub) {
     const bySub = await query<DbUserRow>(
       `SELECT ${USER_SELECT_COLUMNS}
@@ -639,7 +743,9 @@ async function findAuthoritativeUser(
       [sub]
     );
     if (bySub.rows[0]) {
-      return mapUserRow(bySub.rows[0]);
+      const user = mapUserRow(bySub.rows[0]);
+      authUserCache.set(cacheKey, user, AUTH_USER_CACHE_TTL_MS);
+      return user;
     }
   }
 
@@ -673,7 +779,9 @@ async function findAuthoritativeUser(
           );
         }
       }
-      return mapUserRow(matchedRow);
+      const user = mapUserRow(matchedRow);
+      authUserCache.set(cacheKey, user, AUTH_USER_CACHE_TTL_MS);
+      return user;
     }
   }
 
@@ -696,7 +804,7 @@ export async function requireAuth(
 
   let verified;
   try {
-    verified = await verifyJwtToken(token);
+    verified = await verifyJwtSignatureAndClaims(token);
   } catch (err) {
     if (err instanceof JwtAuthError) {
       logger.security('AUTH_TOKEN_REJECTED', err.message, {
@@ -715,7 +823,23 @@ export async function requireAuth(
   }
 
   try {
-    const user = await findAuthoritativeUser(verified.claims, verified.provider);
+    const [revoked, user] = await Promise.all([
+      isTokenRevoked(verified.tokenKey),
+      findAuthoritativeUser(verified.claims, verified.provider),
+    ]);
+
+    if (revoked) {
+      const revokedErr = new JwtAuthError('Token has been revoked.', 'TOKEN_REVOKED', 401);
+      logger.security('AUTH_TOKEN_REJECTED', revokedErr.message, {
+        method: req.method,
+        path: cleanPath,
+        statusCode: revokedErr.statusCode,
+        ip,
+        meta: { code: revokedErr.code },
+      });
+      sendError(res, revokedErr.statusCode, revokedErr.code, revokedErr.message);
+      return;
+    }
     if (!user) {
       logger.security(
         'AUTH_USER_NOT_PROVISIONED',

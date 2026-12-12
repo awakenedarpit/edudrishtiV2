@@ -59,6 +59,47 @@ export interface SubjectDto {
 
 export type AcademicSubjectDto = SubjectDto;
 
+const ACADEMICS_CACHE_TTL_MS = 5 * 60 * 1000;
+const ACADEMICS_CACHE_MAX_ENTRIES = 200;
+
+interface AcademicsCacheEntry {
+  value: unknown;
+  expiresAt: number;
+}
+
+const academicsCache = new Map<string, AcademicsCacheEntry>();
+
+function getAcademicsCached<T>(key: string): T[] | undefined {
+  const entry = academicsCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    academicsCache.delete(key);
+    return undefined;
+  }
+  academicsCache.delete(key);
+  academicsCache.set(key, entry);
+  return [...(entry.value as T[])];
+}
+
+function setAcademicsCached<T>(key: string, value: T[]): void {
+  if (academicsCache.has(key)) {
+    academicsCache.delete(key);
+  } else if (academicsCache.size >= ACADEMICS_CACHE_MAX_ENTRIES) {
+    const oldestKey = academicsCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      academicsCache.delete(oldestKey);
+    }
+  }
+  academicsCache.set(key, {
+    value: [...value],
+    expiresAt: Date.now() + ACADEMICS_CACHE_TTL_MS,
+  });
+}
+
+function invalidateAcademicsCache(): void {
+  academicsCache.clear();
+}
+
 function mapYearRow(row: {
   id: string;
   label: string;
@@ -159,6 +200,11 @@ function mapSubjectRow(row: {
 // ---------------------------------------------------------------------------
 
 export async function listAcademicYears(): Promise<AcademicYearDto[]> {
+  const cacheKey = 'academic_years';
+  const cached = getAcademicsCached<AcademicYearDto>(cacheKey);
+  if (cached) {
+    return cached;
+  }
   const res = await query<{
     id: string;
     label: string;
@@ -167,7 +213,9 @@ export async function listAcademicYears(): Promise<AcademicYearDto[]> {
     created_at: Date | string;
     updated_at: Date | string;
   }>('SELECT id, label, is_current, is_active, created_at, updated_at FROM academic_years ORDER BY label DESC');
-  return res.rows.map(mapYearRow);
+  const rows = res.rows.map(mapYearRow);
+  setAcademicsCached(cacheKey, rows);
+  return rows;
 }
 
 export async function createAcademicYear(
@@ -204,6 +252,9 @@ export async function createAcademicYear(
       },
       client
     );
+    return year;
+  }).then((year) => {
+    invalidateAcademicsCache();
     return year;
   });
 }
@@ -267,6 +318,9 @@ export async function updateAcademicYear(
       client
     );
     return year;
+  }).then((year) => {
+    invalidateAcademicsCache();
+    return year;
   });
 }
 
@@ -289,6 +343,7 @@ export async function deleteAcademicYear(
     target: id,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return { deleted: true, id };
 }
 
@@ -297,6 +352,11 @@ export async function deleteAcademicYear(
 // ---------------------------------------------------------------------------
 
 export async function listBranches(): Promise<BranchDto[]> {
+  const cacheKey = 'branches';
+  const cached = getAcademicsCached<BranchDto>(cacheKey);
+  if (cached) {
+    return cached;
+  }
   const res = await query<{
     id: string;
     code: string;
@@ -306,7 +366,9 @@ export async function listBranches(): Promise<BranchDto[]> {
     created_at: Date | string;
     updated_at: Date | string;
   }>('SELECT id, code, name, department_head, is_active, created_at, updated_at FROM branches ORDER BY code ASC');
-  return res.rows.map(mapBranchRow);
+  const rows = res.rows.map(mapBranchRow);
+  setAcademicsCached(cacheKey, rows);
+  return rows;
 }
 
 export async function createBranch(
@@ -339,6 +401,7 @@ export async function createBranch(
     target: branch.name,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return branch;
 }
 
@@ -402,6 +465,7 @@ export async function updateBranch(
     target: branch.name,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return branch;
 }
 
@@ -424,6 +488,7 @@ export async function deleteBranch(
     target: id,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return { deleted: true, id };
 }
 
@@ -432,6 +497,11 @@ export async function deleteBranch(
 // ---------------------------------------------------------------------------
 
 export async function listSemesters(): Promise<SemesterDto[]> {
+  const cacheKey = 'semesters';
+  const cached = getAcademicsCached<SemesterDto>(cacheKey);
+  if (cached) {
+    return cached;
+  }
   const res = await query<{
     id: string;
     number: number;
@@ -441,7 +511,9 @@ export async function listSemesters(): Promise<SemesterDto[]> {
     created_at: Date | string;
     updated_at: Date | string;
   }>('SELECT id, number, label, academic_year, is_available, created_at, updated_at FROM semesters ORDER BY number ASC');
-  return res.rows.map(mapSemesterRow);
+  const rows = res.rows.map(mapSemesterRow);
+  setAcademicsCached(cacheKey, rows);
+  return rows;
 }
 
 export async function createSemester(
@@ -476,6 +548,7 @@ export async function createSemester(
     target: semester.academicYear,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return semester;
 }
 
@@ -530,6 +603,7 @@ export async function updateSemester(
     target: semester.id,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return semester;
 }
 
@@ -552,6 +626,7 @@ export async function deleteSemester(
     target: id,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return { deleted: true, id };
 }
 
@@ -684,6 +759,16 @@ export async function listSubjects(filters: {
   semesterNumber?: number;
   search?: string;
 }): Promise<SubjectDto[]> {
+  const cacheKey = `subjects:${JSON.stringify({
+    branchId: filters.branchId ?? '',
+    semesterNumber: filters.semesterNumber ?? '',
+    search: filters.search ?? '',
+  })}`;
+  const cached = getAcademicsCached<SubjectDto>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const conditions: string[] = [];
   const values: unknown[] = [];
 
@@ -728,7 +813,9 @@ export async function listSubjects(filters: {
     values
   );
 
-  return res.rows.map(mapSubjectRow);
+  const rows = res.rows.map(mapSubjectRow);
+  setAcademicsCached(cacheKey, rows);
+  return rows;
 }
 
 export async function getSubjectById(id: string): Promise<SubjectDto> {
@@ -852,6 +939,9 @@ export async function createSubject(
       client
     );
 
+    return subject;
+  }).then((subject) => {
+    invalidateAcademicsCache();
     return subject;
   });
 }
@@ -977,6 +1067,9 @@ export async function updateSubject(
     );
 
     return subject;
+  }).then((subject) => {
+    invalidateAcademicsCache();
+    return subject;
   });
 }
 
@@ -999,5 +1092,6 @@ export async function deleteSubject(
     target: id,
     category: 'academic',
   });
+  invalidateAcademicsCache();
   return { deleted: true, id };
 }

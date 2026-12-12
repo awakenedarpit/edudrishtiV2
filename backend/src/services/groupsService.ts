@@ -278,15 +278,17 @@ async function fetchGroupWithMembers(
   if (!row) return null;
 
   const mapped = mapGroupRow(row, viewerId);
-  const members = await fetchGroupMembers(groupId, client);
   const canSeeAllRequests = Boolean(
     viewerActor && canManageGroup(viewerActor, row.creator_id)
   );
-  const joinRequests = canSeeAllRequests
-    ? await fetchJoinRequests(groupId, undefined, client)
-    : viewerId
-      ? await fetchJoinRequests(groupId, viewerId, client)
-      : [];
+  const [members, joinRequests] = await Promise.all([
+    fetchGroupMembers(groupId, client),
+    canSeeAllRequests
+      ? fetchJoinRequests(groupId, undefined, client)
+      : viewerId
+        ? fetchJoinRequests(groupId, viewerId, client)
+        : Promise.resolve([]),
+  ]);
 
   mapped.members = members;
   mapped.joinRequests = joinRequests;
@@ -304,6 +306,8 @@ export async function listGroups(
     subject?: string;
     studyMode?: StudyMode;
     search?: string;
+    limit?: number;
+    offset?: number;
   },
   viewerId: string
 ): Promise<StudyGroupDto[]> {
@@ -356,6 +360,12 @@ export async function listGroups(
     );
   }
 
+  const limit = Math.min(100, Math.max(1, Math.floor(filters.limit ?? 50)));
+  const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+  values.push(limit, offset);
+  const limitIdx = values.length - 1;
+  const offsetIdx = values.length;
+
   const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const res = await query<RawGroupRow>(
     `SELECT sg.*,
@@ -376,7 +386,8 @@ export async function listGroups(
      LEFT JOIN group_memberships gm ON gm.group_id = sg.id
      ${whereSql}
      GROUP BY sg.id, cu.name
-     ORDER BY sg.created_at DESC`,
+     ORDER BY sg.created_at DESC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
     values
   );
 

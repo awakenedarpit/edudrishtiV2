@@ -1211,21 +1211,25 @@ export async function listTeachingOpportunitiesFeed(
         type: 'AVAILABLE_TO_TEACH',
         mine: false,
         limit: 50,
+        skipExpire: true,
       }),
       listLearningOpportunities(actor, {
         type: 'MUTUAL_LEARNING',
         mine: false,
         limit: 50,
+        skipExpire: true,
       }),
       listLearningOpportunities(actor, {
         type: 'AVAILABLE_TO_TEACH',
         mine: true,
         limit: 50,
+        skipExpire: true,
       }),
       listLearningOpportunities(actor, {
         type: 'MUTUAL_LEARNING',
         mine: true,
         limit: 50,
+        skipExpire: true,
       }),
       query<{
         id: string;
@@ -1321,50 +1325,139 @@ export async function listTeachingOpportunitiesFeed(
     .map((o) => o.id);
 
   if (myActiveTeachIds.length > 0) {
-    await withTransaction(async (client) => {
-      const oppRowsRes = await client.query<RawOpportunityRow>(
+    const myOppById = new Map(myOpportunities.map((o) => [o.id, o]));
+    const cachedRes = await query<{
+      opportunity_id: string;
+      matched_student_id: string;
+      target_opportunity_id: string | null;
+      compatibility_score: number;
+      compatibility_band: CompatibilityBand;
+      explanation_reasons: string[] | null;
+      shared_subjects: string[] | null;
+      candidate_name: string;
+      candidate_branch: string | null;
+      candidate_semester: number | null;
+      existing_match_id: string | null;
+      existing_match_status: PeerMatchStatus | null;
+    }>(
+      `SELECT mr.opportunity_id,
+              mr.matched_student_id,
+              mr.target_opportunity_id,
+              mr.compatibility_score,
+              mr.compatibility_band,
+              mr.explanation_reasons,
+              mr.shared_subjects,
+              u.name AS candidate_name,
+              u.branch AS candidate_branch,
+              u.semester AS candidate_semester,
+              pmr.id AS existing_match_id,
+              pmr.status AS existing_match_status
+       FROM matching_results mr
+       JOIN users u ON u.id = mr.matched_student_id AND u.status = 'ACTIVE'
+       LEFT JOIN LATERAL (
+         SELECT id, status
+         FROM peer_match_requests
+         WHERE opportunity_id = mr.opportunity_id
+           AND candidate_id = mr.matched_student_id
+           AND (target_opportunity_id IS NOT DISTINCT FROM mr.target_opportunity_id OR target_opportunity_id IS NULL)
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) pmr ON TRUE
+       WHERE mr.opportunity_id = ANY($1::text[])
+       ORDER BY mr.compatibility_score DESC`,
+      [myActiveTeachIds]
+    );
+
+    const cachedOppIds = new Set<string>();
+    for (const row of cachedRes.rows) {
+      cachedOppIds.add(row.opportunity_id);
+      const myOpp = myOppById.get(row.opportunity_id);
+      if (!myOpp) continue;
+      const key = `${row.matched_student_id}::${row.opportunity_id}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const sharedTopics = row.shared_subjects ?? [];
+      interestedStudents.push({
+        id: `${row.opportunity_id}-${row.matched_student_id}`,
+        studentId: row.matched_student_id,
+        displayName: row.candidate_name,
+        ...(row.candidate_branch ? { branch: row.candidate_branch } : {}),
+        ...(row.candidate_semester != null
+          ? { semester: Number(row.candidate_semester) }
+          : {}),
+        opportunityId: row.opportunity_id,
+        targetOpportunityId: row.target_opportunity_id ?? undefined,
+        opportunityType: myOpp.opportunityType,
+        subjectId: myOpp.subjectId ?? null,
+        subjectName: myOpp.subjectName,
+        subjectCode: myOpp.subjectCode ?? null,
+        selectedTopics:
+          sharedTopics.length > 0 ? sharedTopics : myOpp.selectedTopics,
+        learningGoal: myOpp.learningGoal,
+        learningFormat: myOpp.learningFormat,
+        score: Number(row.compatibility_score),
+        band: row.compatibility_band,
+        reasons: row.explanation_reasons ?? [],
+        matchedTopics: sharedTopics,
+        ...(row.existing_match_id ? { matchId: row.existing_match_id } : {}),
+        ...(row.existing_match_status
+          ? { matchStatus: row.existing_match_status }
+          : {}),
+      });
+    }
+
+    const missingOppIds = myActiveTeachIds.filter((id) => !cachedOppIds.has(id));
+    if (missingOppIds.length > 0) {
+      const oppRowsRes = await query<RawOpportunityRow>(
         `SELECT lo.*, u.name AS student_name, u.branch AS student_branch, u.semester AS student_semester
          FROM learning_opportunities lo
          JOIN users u ON u.id = lo.student_id
          WHERE lo.id = ANY($1::text[])`,
-        [myActiveTeachIds]
+        [missingOppIds]
       );
-      for (const myOppRow of oppRowsRes.rows) {
-        const bundle = await computeAndPersistOpportunityRecommendations(
-          myOppRow,
-          client
+      const CONCURRENCY = 3;
+      for (let i = 0; i < oppRowsRes.rows.length; i += CONCURRENCY) {
+        const batch = oppRowsRes.rows.slice(i, i + CONCURRENCY);
+        const bundles = await Promise.all(
+          batch.map((myOppRow) =>
+            withTransaction((client) =>
+              computeAndPersistOpportunityRecommendations(myOppRow, client)
+            ).then((bundle) => ({ myOppRow, bundle }))
+          )
         );
-        for (const rec of bundle.recommendations) {
-          const key = `${rec.candidateId}::${myOppRow.id}`;
-          if (seenKeys.has(key)) continue;
-          seenKeys.add(key);
-          interestedStudents.push({
-            id: `${myOppRow.id}-${rec.candidateId}`,
-            studentId: rec.candidateId,
-            displayName: rec.displayName,
-            ...(rec.branch ? { branch: rec.branch } : {}),
-            ...(rec.semester != null ? { semester: rec.semester } : {}),
-            opportunityId: myOppRow.id,
-            targetOpportunityId: rec.targetOpportunityId ?? undefined,
-            opportunityType: myOppRow.opportunity_type,
-            subjectId: myOppRow.subject_id ?? null,
-            subjectName: myOppRow.subject_name,
-            subjectCode: myOppRow.subject_code ?? null,
-            selectedTopics: rec.relevantTopics,
-            learningGoal: myOppRow.learning_goal,
-            learningFormat: myOppRow.learning_format,
-            score: rec.score,
-            band: rec.band,
-            reasons: rec.reasons,
-            matchedTopics: rec.matchedTopics,
-            ...(rec.existingMatchId ? { matchId: rec.existingMatchId } : {}),
-            ...(rec.existingMatchStatus
-              ? { matchStatus: rec.existingMatchStatus }
-              : {}),
-          });
+        for (const { myOppRow, bundle } of bundles) {
+          for (const rec of bundle.recommendations) {
+            const key = `${rec.candidateId}::${myOppRow.id}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            interestedStudents.push({
+              id: `${myOppRow.id}-${rec.candidateId}`,
+              studentId: rec.candidateId,
+              displayName: rec.displayName,
+              ...(rec.branch ? { branch: rec.branch } : {}),
+              ...(rec.semester != null ? { semester: rec.semester } : {}),
+              opportunityId: myOppRow.id,
+              targetOpportunityId: rec.targetOpportunityId ?? undefined,
+              opportunityType: myOppRow.opportunity_type,
+              subjectId: myOppRow.subject_id ?? null,
+              subjectName: myOppRow.subject_name,
+              subjectCode: myOppRow.subject_code ?? null,
+              selectedTopics: rec.relevantTopics,
+              learningGoal: myOppRow.learning_goal,
+              learningFormat: myOppRow.learning_format,
+              score: rec.score,
+              band: rec.band,
+              reasons: rec.reasons,
+              matchedTopics: rec.matchedTopics,
+              ...(rec.existingMatchId ? { matchId: rec.existingMatchId } : {}),
+              ...(rec.existingMatchStatus
+                ? { matchStatus: rec.existingMatchStatus }
+                : {}),
+            });
+          }
         }
       }
-    });
+    }
   }
 
   return {

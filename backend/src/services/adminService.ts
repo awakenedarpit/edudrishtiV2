@@ -10,7 +10,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { env } from '../config/env';
 import { query, withTransaction } from '../db/pool';
-import type { AuthenticatedUser } from '../middleware/auth';
+import { invalidateAuthUserCache, type AuthenticatedUser } from '../middleware/auth';
 import type { AccountStatus, AdminPermission, UserRole } from '../types';
 import {
   BadRequestError,
@@ -551,6 +551,7 @@ export async function updateStudent(params: {
     });
   }
 
+  invalidateAuthUserCache(updated.id);
   return { student: updated };
 }
 
@@ -788,6 +789,7 @@ export async function updateAdmin(params: {
     nextStatus,
   });
 
+  invalidateAuthUserCache(updated.id);
   return { admin: updated };
 }
 

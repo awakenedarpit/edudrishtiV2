@@ -1,6 +1,8 @@
 import { query, withTransaction } from '../db/pool';
 import {
   JwtAuthError,
+  invalidateAuthUserCache,
+  markTokenRevokedInCache,
   revokeToken,
   signChallengeToken,
   signLocalToken,
@@ -236,6 +238,9 @@ export async function completeNewPassword(params: {
     return mapped;
   });
 
+  markTokenRevokedInCache(verified.tokenKey);
+  invalidateAuthUserCache(freshUser.id);
+
   const signed = signLocalToken({
     id: freshUser.id,
     email: freshUser.email,
@@ -297,6 +302,7 @@ export async function changePassword(params: {
      WHERE id = $2`,
     [nextHash, params.user.id]
   );
+  invalidateAuthUserCache(params.user.id);
 
   await writeAuditLog({
     actorId: params.user.id,
@@ -320,6 +326,7 @@ export async function logoutSession(params: {
       params.auth.expiresAtMs,
       params.auth.user.id
     );
+    invalidateAuthUserCache(params.auth.user.id);
     await writeAuditLog({
       actorId: params.auth.user.id,
       actorName: params.auth.user.name,
@@ -336,6 +343,7 @@ export async function logoutSession(params: {
     if (info) {
       await revokeToken(info.tokenKey, info.expiresAtMs, info.sub);
       if (info.sub) {
+        invalidateAuthUserCache(info.sub);
         const userRes = await query<DbUserRow>(
           `SELECT ${PUBLIC_USER_COLUMNS} FROM users WHERE id = $1 OR cognito_sub = $1 LIMIT 1`,
           [info.sub]
@@ -457,6 +465,7 @@ export async function updateMyProfile(params: {
     );
     if (updatedRes.rows[0]) {
       updatedUser = mapDbUserToPublic(updatedRes.rows[0]);
+      invalidateAuthUserCache(params.user.id);
     }
   }
 

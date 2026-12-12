@@ -373,7 +373,21 @@ export function opportunityRowToCandidateOpp(
   };
 }
 
-export async function expireStaleOpportunities(client?: PoolClient): Promise<string[]> {
+const EXPIRE_STALE_COOLDOWN_MS = 60_000;
+let lastExpireStaleAt = 0;
+let inFlightExpireStale: Promise<string[]> | null = null;
+
+export async function expireStaleOpportunities(
+  client?: PoolClient,
+  options?: { force?: boolean }
+): Promise<string[]> {
+  if (!options?.force && Date.now() - lastExpireStaleAt < EXPIRE_STALE_COOLDOWN_MS) {
+    return [];
+  }
+  if (!client && !options?.force && inFlightExpireStale) {
+    return inFlightExpireStale;
+  }
+
   const run = async (tx: PoolClient): Promise<string[]> => {
     const expiredRes = await tx.query<{
       id: string;
@@ -450,7 +464,21 @@ export async function expireStaleOpportunities(client?: PoolClient): Promise<str
     return oppIds;
   };
 
-  return client ? run(client) : withTransaction(run);
+  const execPromise = (client ? run(client) : withTransaction(run)).then((ids) => {
+    lastExpireStaleAt = Date.now();
+    return ids;
+  });
+
+  if (!client) {
+    inFlightExpireStale = execPromise.finally(() => {
+      if (inFlightExpireStale === execPromise) {
+        inFlightExpireStale = null;
+      }
+    });
+    return inFlightExpireStale;
+  }
+
+  return execPromise;
 }
 
 export async function cancelOrExpirePendingMatchesForOpportunity(
@@ -986,7 +1014,9 @@ export async function computeAndPersistOpportunityRecommendations(
        LEFT JOIN peer_learning_profiles p ON p.user_id = u.id
        WHERE u.id <> $1
          AND u.role = 'STUDENT'
-         AND u.status = 'ACTIVE'`,
+         AND u.status = 'ACTIVE'
+       ORDER BY u.updated_at DESC NULLS LAST, u.created_at DESC
+       LIMIT 200`,
       [oppRow.student_id]
     ),
     client.query<RawOpportunityRow>(
@@ -1000,7 +1030,9 @@ export async function computeAndPersistOpportunityRecommendations(
          AND u.role = 'STUDENT'
          AND u.status = 'ACTIVE'
          AND COALESCE(p.discoverable, TRUE) = TRUE
-         AND COALESCE(p.is_available, TRUE) = TRUE`,
+         AND COALESCE(p.is_available, TRUE) = TRUE
+       ORDER BY lo.updated_at DESC, lo.created_at DESC
+       LIMIT 200`,
       []
     ),
     getBidirectionalBlockedIds(oppRow.student_id, client),
@@ -1351,8 +1383,36 @@ export async function computeAndPersistOpportunityRecommendations(
   const calculatedAt = new Date().toISOString();
   const seenLegacyCandidateIds = new Set<string>();
   const persistedKeys = new Set<string>();
+  const seenInsertKeys = new Set<string>();
+
+  const rowsToInsert: Array<{
+    id: string;
+    studentId: string;
+    candidateId: string;
+    legacyRequestId: string | null;
+    opportunityId: string;
+    targetOpportunityId: string | null;
+    recType: RecommendationType;
+    reciprocalScore: number | null;
+    score: number;
+    subjectOverlapScore: number;
+    availabilityOverlapScore: number;
+    sharedSubjects: string[];
+    matchingAvailability: string[];
+    matchReason: string;
+    criterionScoresJson: string;
+    reasons: string[];
+    limitations: string[];
+    band: string;
+    algorithmVersion: string;
+    calculatedAt: string;
+  }> = [];
 
   for (const rec of allRecommendations) {
+    const dedupPairKey = `${rec.candidateId}::${rec.targetOpportunityId ?? ''}`;
+    if (seenInsertKeys.has(dedupPairKey)) continue;
+    seenInsertKeys.add(dedupPairKey);
+
     let legacyRequestIdToStore: string | null = null;
     if (
       oppRow.legacy_learning_request_id &&
@@ -1365,7 +1425,74 @@ export async function computeAndPersistOpportunityRecommendations(
     const recType: RecommendationType =
       rec.recommendationType === 'RECIPROCAL' ? 'RECIPROCAL' : 'DIRECT';
 
-    const insertResult = await client.query<{ id: string }>(
+    rowsToInsert.push({
+      id: `mr-${randomUUID()}`,
+      studentId: oppRow.student_id,
+      candidateId: rec.candidateId,
+      legacyRequestId: legacyRequestIdToStore,
+      opportunityId: oppRow.id,
+      targetOpportunityId: rec.targetOpportunityId ?? null,
+      recType,
+      reciprocalScore: recType === 'RECIPROCAL' ? rec.score : null,
+      score: rec.score,
+      subjectOverlapScore: rec.criterionScores.subjectTopic ?? 0,
+      availabilityOverlapScore: rec.criterionScores.availability ?? 0,
+      sharedSubjects: uniqueTrimmed([oppRow.subject_name, ...rec.matchedTopics]),
+      matchingAvailability: [rec.overlapSummary],
+      matchReason: rec.reasons.join('; '),
+      criterionScoresJson: JSON.stringify(rec.criterionScores),
+      reasons: rec.reasons,
+      limitations: rec.limitations,
+      band: rec.band,
+      algorithmVersion: rec.algorithmVersion || ALGORITHM_VERSION,
+      calculatedAt,
+    });
+  }
+
+  if (rowsToInsert.length > 0) {
+    const batchParams: unknown[] = [];
+    const valueTuples: string[] = [];
+    const COLS_PER_ROW = 20;
+
+    for (let i = 0; i < rowsToInsert.length; i++) {
+      const r = rowsToInsert[i];
+      const base = i * COLS_PER_ROW;
+      batchParams.push(
+        r.id,
+        r.studentId,
+        r.candidateId,
+        r.legacyRequestId,
+        r.opportunityId,
+        r.targetOpportunityId,
+        r.recType,
+        r.reciprocalScore,
+        r.score,
+        r.subjectOverlapScore,
+        r.availabilityOverlapScore,
+        r.sharedSubjects,
+        r.matchingAvailability,
+        r.matchReason,
+        r.criterionScoresJson,
+        r.reasons,
+        r.limitations,
+        r.band,
+        r.algorithmVersion,
+        r.calculatedAt
+      );
+      valueTuples.push(
+        `($${base + 1}::text, $${base + 2}::text, $${base + 3}::text, $${base + 4}::text, ` +
+          `$${base + 5}::text, $${base + 6}::text, $${base + 7}::text, $${base + 8}::numeric, ` +
+          `$${base + 9}::numeric, $${base + 10}::numeric, $${base + 11}::numeric, ` +
+          `$${base + 12}::text[], $${base + 13}::text[], $${base + 14}::text, ` +
+          `$${base + 15}::jsonb, $${base + 16}::text[], $${base + 17}::text[], ` +
+          `$${base + 18}::text, $${base + 19}::text, $${base + 20}::timestamptz)`
+      );
+    }
+
+    const insertResult = await client.query<{
+      matched_student_id: string;
+      target_opportunity_id: string | null;
+    }>(
       `INSERT INTO matching_results (
          id, student_id, matched_student_id, learning_request_id,
          opportunity_id, target_opportunity_id, recommendation_type, reciprocal_score,
@@ -1376,16 +1503,22 @@ export async function computeAndPersistOpportunityRecommendations(
          compatibility_band, algorithm_version, calculated_at
        )
        SELECT
-         $1, $2, u.id, $4,
-         $5, $6, $7, $8,
-         $9, $10, $11,
-         $12, $13, $14,
+         v.id, v.student_id, u.id, v.learning_request_id,
+         v.opportunity_id, v.target_opportunity_id, v.recommendation_type, v.reciprocal_score,
+         v.compatibility_score, v.subject_overlap_score, v.availability_overlap_score,
+         v.shared_subjects, v.matching_availability, v.match_reason,
          'SUGGESTED', FALSE,
-         $15::jsonb, $16, $17,
-         $18, $19, $20::timestamptz
-       FROM users u
-       WHERE u.id = $3
-         AND u.status = 'ACTIVE'
+         v.criterion_scores, v.explanation_reasons, v.limitation_notes,
+         v.compatibility_band, v.algorithm_version, v.calculated_at
+       FROM (VALUES ${valueTuples.join(', ')}) AS v(
+         id, student_id, matched_student_id, learning_request_id,
+         opportunity_id, target_opportunity_id, recommendation_type, reciprocal_score,
+         compatibility_score, subject_overlap_score, availability_overlap_score,
+         shared_subjects, matching_availability, match_reason,
+         criterion_scores, explanation_reasons, limitation_notes,
+         compatibility_band, algorithm_version, calculated_at
+       )
+       JOIN users u ON u.id = v.matched_student_id AND u.status = 'ACTIVE'
        ON CONFLICT (opportunity_id, matched_student_id, COALESCE(target_opportunity_id, ''))
        WHERE opportunity_id IS NOT NULL
        DO UPDATE SET
@@ -1404,32 +1537,14 @@ export async function computeAndPersistOpportunityRecommendations(
          compatibility_band = EXCLUDED.compatibility_band,
          algorithm_version = EXCLUDED.algorithm_version,
          calculated_at = EXCLUDED.calculated_at
-       RETURNING id`,
-      [
-        `mr-${randomUUID()}`,
-        oppRow.student_id,
-        rec.candidateId,
-        legacyRequestIdToStore,
-        oppRow.id,
-        rec.targetOpportunityId ?? null,
-        recType,
-        recType === 'RECIPROCAL' ? rec.score : null,
-        rec.score,
-        rec.criterionScores.subjectTopic ?? 0,
-        rec.criterionScores.availability ?? 0,
-        uniqueTrimmed([oppRow.subject_name, ...rec.matchedTopics]),
-        [rec.overlapSummary],
-        rec.reasons.join('; '),
-        JSON.stringify(rec.criterionScores),
-        rec.reasons,
-        rec.limitations,
-        rec.band,
-        rec.algorithmVersion || ALGORITHM_VERSION,
-        calculatedAt,
-      ]
+       RETURNING matched_student_id, target_opportunity_id`,
+      batchParams
     );
-    if ((insertResult.rowCount ?? 0) > 0) {
-      persistedKeys.add(`${rec.candidateId}::${rec.targetOpportunityId ?? ''}`);
+
+    for (const row of insertResult.rows) {
+      persistedKeys.add(
+        `${row.matched_student_id}::${row.target_opportunity_id ?? ''}`
+      );
     }
   }
 
@@ -1514,6 +1629,7 @@ export async function listLearningOpportunities(
     search?: string;
     page?: number;
     limit?: number;
+    skipExpire?: boolean;
   }
 ): Promise<{
   items: LearningOpportunityDto[];
@@ -1524,7 +1640,9 @@ export async function listLearningOpportunities(
     totalPages: number;
   };
 }> {
-  await expireStaleOpportunities();
+  if (!filters.skipExpire) {
+    await expireStaleOpportunities();
+  }
 
   const page = Math.max(1, filters.page ?? 1);
   const limit = Math.min(100, Math.max(1, filters.limit ?? 20));
@@ -1662,9 +1780,37 @@ export async function getLearningOpportunityById(
     [opportunityId]
   );
 
-  const row = res.rows[0];
+  let row = res.rows[0];
   if (!row) {
     throw new NotFoundError('Learning opportunity not found.', 'OPPORTUNITY_NOT_FOUND');
+  }
+
+  if (
+    row.status === 'ACTIVE' &&
+    row.expires_at !== null &&
+    row.expires_at !== undefined &&
+    new Date(row.expires_at).getTime() <= Date.now()
+  ) {
+    await expireStaleOpportunities(undefined, { force: true });
+    const refreshedRes = await query<RawOpportunityRow>(
+      `SELECT lo.*,
+              u.name AS student_name,
+              u.branch AS student_branch,
+              u.semester AS student_semester,
+              u.role AS student_role,
+              u.status AS student_status,
+              p.discoverable AS profile_discoverable,
+              p.is_available AS profile_is_available
+       FROM learning_opportunities lo
+       JOIN users u ON u.id = lo.student_id
+       LEFT JOIN peer_learning_profiles p ON p.user_id = lo.student_id
+       WHERE lo.id = $1
+       LIMIT 1`,
+      [opportunityId]
+    );
+    if (refreshedRes.rows[0]) {
+      row = refreshedRes.rows[0];
+    }
   }
 
   if (row.student_id !== actor.id) {

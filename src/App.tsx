@@ -1,44 +1,187 @@
+import { Suspense, lazy, type ComponentType } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/layout/AppLayout';
 import { LoadingState } from './components/ui/LoadingState';
 import { ToastContainer } from './components/ui/ToastContainer';
 import { AppProvider, useAppContext } from './context/AppContext';
-import { AdminAccountPage } from './pages/admin/AdminAccountPage';
-import { AdminAdminsPage } from './pages/admin/AdminAdminsPage';
-import { AdminBranchesPage } from './pages/admin/AdminBranchesPage';
-import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
-import { AdminPyqsPage } from './pages/admin/AdminPyqsPage';
-import { AdminResourcesPage } from './pages/admin/AdminResourcesPage';
-import { AdminSemestersPage } from './pages/admin/AdminSemestersPage';
-import { AdminStudentsPage } from './pages/admin/AdminStudentsPage';
-import { AdminSubjectsPage } from './pages/admin/AdminSubjectsPage';
-import { AdminTutorReviewPage } from './pages/admin/AdminTutorReviewPage';
-import { AdminLoginPage } from './pages/auth/AdminLoginPage';
 import {
   AccountDeactivatedScreen,
   UnauthorizedPortalScreen,
 } from './pages/auth/AuthStatusScreens';
-import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage';
 import { LoginPage } from './pages/auth/LoginPage';
-import { SuperAdminLoginPage } from './pages/auth/SuperAdminLoginPage';
-import { NotificationsPage } from './pages/NotificationsPage';
-import { PeerTutoringPage } from './pages/PeerTutoringPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { SettingsPage } from './pages/SettingsPage';
-import { StudyGroupDetailPage } from './pages/StudyGroupDetailPage';
-import { StudyGroupsPage } from './pages/StudyGroupsPage';
-import { BecomeTutorPage } from './pages/student/BecomeTutorPage';
-import { PyqsVaultPage } from './pages/student/PyqsVaultPage';
-import { NotesPoolPage } from './pages/student/NotesPoolPage';
-import { PeerConnectPage } from './pages/student/PeerConnectPage';
-import { StudentChatbotPage } from './pages/student/StudentChatbotPage';
-import { StudentDashboardPage } from './pages/student/StudentDashboardPage';
-import { StudyResourcesPage } from './pages/student/StudyResourcesPage';
-import { SubjectDiscoveryPage } from './pages/student/SubjectDiscoveryPage';
 import type { UserRole } from './types';
+
+function lazyNamed<T extends ComponentType<Record<string, never>>>(
+  loader: () => Promise<Record<string, T>>,
+  exportName: string
+) {
+  return lazy(() => loader().then((mod) => ({ default: mod[exportName] })));
+}
+
+const AdminAccountPage = lazyNamed(
+  () => import('./pages/admin/AdminAccountPage'),
+  'AdminAccountPage'
+);
+const AdminAdminsPage = lazyNamed(
+  () => import('./pages/admin/AdminAdminsPage'),
+  'AdminAdminsPage'
+);
+const AdminBranchesPage = lazyNamed(
+  () => import('./pages/admin/AdminBranchesPage'),
+  'AdminBranchesPage'
+);
+const AdminDashboardPage = lazyNamed(
+  () => import('./pages/admin/AdminDashboardPage'),
+  'AdminDashboardPage'
+);
+const AdminPyqsPage = lazyNamed(
+  () => import('./pages/admin/AdminPyqsPage'),
+  'AdminPyqsPage'
+);
+const AdminResourcesPage = lazyNamed(
+  () => import('./pages/admin/AdminResourcesPage'),
+  'AdminResourcesPage'
+);
+const AdminSemestersPage = lazyNamed(
+  () => import('./pages/admin/AdminSemestersPage'),
+  'AdminSemestersPage'
+);
+const AdminStudentsPage = lazyNamed(
+  () => import('./pages/admin/AdminStudentsPage'),
+  'AdminStudentsPage'
+);
+const AdminSubjectsPage = lazyNamed(
+  () => import('./pages/admin/AdminSubjectsPage'),
+  'AdminSubjectsPage'
+);
+const AdminTutorReviewPage = lazyNamed(
+  () => import('./pages/admin/AdminTutorReviewPage'),
+  'AdminTutorReviewPage'
+);
+
+const AdminLoginPage = lazyNamed(
+  () => import('./pages/auth/AdminLoginPage'),
+  'AdminLoginPage'
+);
+const ForgotPasswordPage = lazyNamed(
+  () => import('./pages/auth/ForgotPasswordPage'),
+  'ForgotPasswordPage'
+);
+const SuperAdminLoginPage = lazyNamed(
+  () => import('./pages/auth/SuperAdminLoginPage'),
+  'SuperAdminLoginPage'
+);
+
+const NotificationsPage = lazyNamed(
+  () => import('./pages/NotificationsPage'),
+  'NotificationsPage'
+);
+const PeerTutoringPage = lazyNamed(
+  () => import('./pages/PeerTutoringPage'),
+  'PeerTutoringPage'
+);
+const ProfilePage = lazyNamed(() => import('./pages/ProfilePage'), 'ProfilePage');
+const SettingsPage = lazyNamed(() => import('./pages/SettingsPage'), 'SettingsPage');
+const StudyGroupDetailPage = lazyNamed(
+  () => import('./pages/StudyGroupDetailPage'),
+  'StudyGroupDetailPage'
+);
+const StudyGroupsPage = lazyNamed(
+  () => import('./pages/StudyGroupsPage'),
+  'StudyGroupsPage'
+);
+
+const BecomeTutorPage = lazyNamed(
+  () => import('./pages/student/BecomeTutorPage'),
+  'BecomeTutorPage'
+);
+const PyqsVaultPage = lazyNamed(
+  () => import('./pages/student/PyqsVaultPage'),
+  'PyqsVaultPage'
+);
+const NotesPoolPage = lazyNamed(
+  () => import('./pages/student/NotesPoolPage'),
+  'NotesPoolPage'
+);
+const PeerConnectPage = lazyNamed(
+  () => import('./pages/student/PeerConnectPage'),
+  'PeerConnectPage'
+);
+const StudentChatbotPage = lazyNamed(
+  () => import('./pages/student/StudentChatbotPage'),
+  'StudentChatbotPage'
+);
+const StudentDashboardPage = lazyNamed(
+  () => import('./pages/student/StudentDashboardPage'),
+  'StudentDashboardPage'
+);
+const StudyResourcesPage = lazyNamed(
+  () => import('./pages/student/StudyResourcesPage'),
+  'StudyResourcesPage'
+);
+const SubjectDiscoveryPage = lazyNamed(
+  () => import('./pages/student/SubjectDiscoveryPage'),
+  'SubjectDiscoveryPage'
+);
 
 function isAdminRole(role: UserRole | undefined): boolean {
   return role === 'ADMIN' || role === 'SUPER_ADMIN';
+}
+
+function PageShellSkeleton() {
+  return (
+    <div
+      className="min-h-screen bg-[var(--color-bg-canvas)] px-4 py-8 sm:px-8"
+      role="status"
+      aria-label="Loading page"
+    >
+      <div className="mx-auto max-w-5xl space-y-6 animate-pulse">
+        <div className="flex items-center justify-between rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-bg-surface)] px-5 py-3.5 shadow-[var(--shadow-card)]">
+          <div className="flex items-center gap-3">
+            <div className="h-7 w-7 rounded-full bg-[var(--color-primary)]/20" />
+            <div className="h-4 w-32 rounded bg-[var(--color-surface-container)]" />
+          </div>
+          <div className="h-8 w-24 rounded-full bg-[var(--color-surface-container)]" />
+        </div>
+        <LoadingState count={3} variant="cards" />
+      </div>
+    </div>
+  );
+}
+
+function hasPendingAuthSessionOrCallback(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  const params = new URLSearchParams(window.location.search);
+  if ((params.has('code') || params.has('error')) && params.has('state')) {
+    return true;
+  }
+  try {
+    if (
+      window.sessionStorage.getItem('edudrishti_cognito_session') ||
+      window.localStorage.getItem('edudrishti_cognito_session') ||
+      window.sessionStorage.getItem('edudrishti_local_session') ||
+      window.localStorage.getItem('edudrishti_local_session')
+    ) {
+      return true;
+    }
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (key?.startsWith('oidc.user:')) {
+        return true;
+      }
+    }
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key?.startsWith('oidc.user:')) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function AuthLoadingFallback() {
@@ -60,7 +203,7 @@ function PublicAuthRoute() {
     portalUnauthorized,
   } = useAppContext();
 
-  if (authLoading) {
+  if (authLoading && hasPendingAuthSessionOrCallback()) {
     return <AuthLoadingFallback />;
   }
   if (accountDeactivatedMessage) {
@@ -212,7 +355,8 @@ function RootRedirect() {
 
 function AppRoutes() {
   return (
-    <Routes>
+    <Suspense fallback={<PageShellSkeleton />}>
+      <Routes>
       <Route path="/" element={<RootRedirect />} />
       <Route path="/dashboard" element={<RootRedirect />} />
       <Route path="/unauthorized" element={<UnauthorizedPortalScreen />} />
@@ -273,7 +417,8 @@ function AppRoutes() {
       </Route>
 
       <Route path="*" element={<RootRedirect />} />
-    </Routes>
+      </Routes>
+    </Suspense>
   );
 }
 

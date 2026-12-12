@@ -125,14 +125,19 @@ export async function listNotifications(
   const conditions = ['user_id = $1'];
   const values: unknown[] = [actor.id];
 
+  const isUnreadOnlyFilter =
+    options.isRead === 'false' ||
+    (options.isRead === undefined && options.unreadOnly === true);
+
   if (options.isRead === 'true') {
     conditions.push('is_read = TRUE');
-  } else if (options.isRead === 'false' || (options.isRead === undefined && options.unreadOnly === true)) {
+  } else if (isUnreadOnlyFilter) {
     conditions.push('is_read = FALSE');
   }
 
   const normalizedType = options.type?.trim();
-  if (normalizedType && normalizedType.toUpperCase() !== 'ALL') {
+  const hasTypeFilter = Boolean(normalizedType && normalizedType.toUpperCase() !== 'ALL');
+  if (hasTypeFilter && normalizedType) {
     values.push(normalizedType);
     conditions.push(`type = $${values.length}`);
   }
@@ -140,6 +145,7 @@ export async function listNotifications(
   const whereClause = conditions.join(' AND ');
   const limitParamIdx = values.length + 1;
   const offsetParamIdx = values.length + 2;
+  const skipDuplicateUnreadQuery = isUnreadOnlyFilter && !hasTypeFilter;
 
   const [rowsRes, totalRes, unreadRes] = await Promise.all([
     query<NotificationRow>(
@@ -156,16 +162,20 @@ export async function listNotifications(
        WHERE ${whereClause}`,
       values
     ),
-    query<{ count: string }>(
-      'SELECT COUNT(*)::TEXT AS count FROM notifications WHERE user_id = $1 AND is_read = FALSE',
-      [actor.id]
-    ),
+    skipDuplicateUnreadQuery
+      ? Promise.resolve(null)
+      : query<{ count: string }>(
+          'SELECT COUNT(*)::TEXT AS count FROM notifications WHERE user_id = $1 AND is_read = FALSE',
+          [actor.id]
+        ),
   ]);
 
   const items = rowsRes.rows.map(mapNotificationRow);
   const total = Number.parseInt(totalRes.rows[0]?.count || '0', 10);
   const totalPages = Math.max(1, Math.ceil(total / limit));
-  const unreadCount = Number.parseInt(unreadRes.rows[0]?.count || '0', 10);
+  const unreadCount = skipDuplicateUnreadQuery
+    ? total
+    : Number.parseInt(unreadRes?.rows[0]?.count || '0', 10);
 
   return {
     items,

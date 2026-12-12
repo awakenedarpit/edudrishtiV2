@@ -10,6 +10,7 @@ export async function getAcademicYears(
 ): Promise<void> {
   try {
     const years = await academicsService.listAcademicYears();
+    res.setHeader('Cache-Control', 'private, max-age=300, stale-while-revalidate=60');
     sendSuccess(res, { years });
   } catch (err) {
     next(err);
@@ -92,6 +93,7 @@ export async function getBranches(
 ): Promise<void> {
   try {
     const branches = await academicsService.listBranches();
+    res.setHeader('Cache-Control', 'private, max-age=300, stale-while-revalidate=60');
     sendSuccess(res, { branches });
   } catch (err) {
     next(err);
@@ -176,6 +178,7 @@ export async function getSemesters(
 ): Promise<void> {
   try {
     const semesters = await academicsService.listSemesters();
+    res.setHeader('Cache-Control', 'private, max-age=300, stale-while-revalidate=60');
     sendSuccess(res, { semesters });
   } catch (err) {
     next(err);
@@ -265,6 +268,7 @@ export async function getSubjects(
       search?: string;
     };
     const subjects = await academicsService.listSubjects(q);
+    res.setHeader('Cache-Control', 'private, max-age=300, stale-while-revalidate=60');
     sendSuccess(res, { subjects });
   } catch (err) {
     next(err);

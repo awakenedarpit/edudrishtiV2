@@ -243,6 +243,8 @@ export async function listPyqs(
     subject?: string;
     examType?: ExamType;
     search?: string;
+    limit?: number;
+    offset?: number;
   },
   viewer?: AuthenticatedUser
 ): Promise<PyqDto[]> {
@@ -280,6 +282,12 @@ export async function listPyqs(
     );
   }
 
+  const limit = Math.min(200, Math.max(1, Math.floor(filters.limit ?? 100)));
+  const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+  values.push(limit, offset);
+  const limitIdx = values.length - 1;
+  const offsetIdx = values.length;
+
   const res = await query<{
     id: string;
     document_id: string;
@@ -307,7 +315,8 @@ export async function listPyqs(
      JOIN documents d ON d.id = pm.document_id
      LEFT JOIN users u ON u.id = d.uploaded_by
      WHERE ${conditions.join(' AND ')}
-     ORDER BY pm.created_at DESC`,
+     ORDER BY pm.created_at DESC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
     values
   );
 
@@ -742,6 +751,8 @@ export async function listResources(
     subject?: string;
     resourceType?: ResourceType;
     search?: string;
+    limit?: number;
+    offset?: number;
   },
   viewer?: AuthenticatedUser
 ): Promise<StudyResourceDto[]> {
@@ -774,6 +785,12 @@ export async function listResources(
     );
   }
 
+  const limit = Math.min(200, Math.max(1, Math.floor(filters.limit ?? 100)));
+  const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+  values.push(limit, offset);
+  const limitIdx = values.length - 1;
+  const offsetIdx = values.length;
+
   const res = await query<{
     id: string;
     document_id: string;
@@ -801,7 +818,8 @@ export async function listResources(
      JOIN documents d ON d.id = rm.document_id
      LEFT JOIN users u ON u.id = d.uploaded_by
      WHERE ${conditions.join(' AND ')}
-     ORDER BY rm.created_at DESC`,
+     ORDER BY rm.created_at DESC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
     values
   );
 
@@ -1330,6 +1348,8 @@ export async function listNotesPool(
     subject?: string;
     tag?: string;
     search?: string;
+    limit?: number;
+    offset?: number;
   },
   viewer?: AuthenticatedUser
 ): Promise<NotesPoolItemDto[]> {
@@ -1364,6 +1384,12 @@ export async function listNotesPool(
     );
   }
 
+  const limit = Math.min(200, Math.max(1, Math.floor(filters.limit ?? 100)));
+  const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+  values.push(limit, offset);
+  const limitIdx = values.length - 1;
+  const offsetIdx = values.length;
+
   const res = await query<{
     id: string;
     document_id: string;
@@ -1392,7 +1418,8 @@ export async function listNotesPool(
      JOIN documents d ON d.id = np.document_id
      LEFT JOIN users u ON u.id = d.uploaded_by
      WHERE ${conditions.join(' AND ')}
-     ORDER BY np.upvotes DESC, np.created_at DESC`,
+     ORDER BY np.upvotes DESC, np.created_at DESC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
     values
   );
 

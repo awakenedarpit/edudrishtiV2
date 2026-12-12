@@ -99,22 +99,43 @@ function mapCognitoError(errorType: string, fallbackMessage: string): string {
   }
 }
 
+const COGNITO_REQUEST_TIMEOUT_MS = 15_000;
+
 async function callCognitoApi<TResponse>(
   action: string,
   payload: Record<string, unknown>
 ): Promise<TResponse> {
   const endpoint = getCognitoEndpoint();
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => {
+    controller.abort();
+  }, COGNITO_REQUEST_TIMEOUT_MS);
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-amz-json-1.1',
-      'X-Amz-Target': `AWSCognitoIdentityProviderService.${action}`,
-    },
-    body: JSON.stringify(payload),
-  });
-
-  const text = await response.text();
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-amz-json-1.1',
+        'X-Amz-Target': `AWSCognitoIdentityProviderService.${action}`,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    text = await response.text();
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      throw new CognitoAuthError(
+        'Authentication service timed out. Please try again.',
+        'RequestTimeout',
+        408
+      );
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
   let parsed: unknown = {};
   if (text) {
     try {
