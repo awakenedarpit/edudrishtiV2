@@ -16,6 +16,14 @@ interface CachedDatabaseSecret {
 const secretCache = new Map<string, CachedDatabaseSecret>();
 const inFlightResolutions = new Map<string, Promise<string>>();
 
+interface CachedGeminiSecret {
+  apiKey: string;
+  expiresAtMs: number;
+}
+
+const geminiSecretCache = new Map<string, CachedGeminiSecret>();
+const geminiInFlightResolutions = new Map<string, Promise<string>>();
+
 let defaultSecretsClient: SecretsManagerClient | null = null;
 let injectedTestSecretsClient: SecretsManagerClient | null = null;
 
@@ -40,6 +48,14 @@ export function invalidateDatabaseSecretCache(secretArn?: string): void {
     secretCache.delete(secretArn);
   } else {
     secretCache.clear();
+  }
+}
+
+export function invalidateGeminiSecretCache(secretArn?: string): void {
+  if (secretArn) {
+    geminiSecretCache.delete(secretArn);
+  } else {
+    geminiSecretCache.clear();
   }
 }
 
@@ -258,5 +274,137 @@ export async function resolveDatabaseUrlFromSecretsManager(options?: {
   })();
 
   inFlightResolutions.set(secretArn, fetchPromise);
+  return fetchPromise;
+}
+
+/**
+ * Parses a Secrets Manager payload containing either:
+ * - a raw Gemini API key string
+ * - JSON `{ GEMINI_API_KEY | apiKey | secret }`
+ */
+export function parseGeminiSecretPayload(rawSecret: string): string {
+  const trimmed = rawSecret.trim();
+  if (!trimmed) {
+    throw new ServiceUnavailableError(
+      'Gemini secret payload is empty.',
+      'GEMINI_SECRET_INVALID'
+    );
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(trimmed);
+    } catch {
+      throw new ServiceUnavailableError(
+        'Gemini secret payload is not valid JSON.',
+        'GEMINI_SECRET_INVALID'
+      );
+    }
+
+    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+      throw new ServiceUnavailableError(
+        'Gemini secret JSON payload must be an object.',
+        'GEMINI_SECRET_INVALID'
+      );
+    }
+
+    const record = parsedJson as Record<string, unknown>;
+    const keyCandidates = [record.GEMINI_API_KEY, record.apiKey, record.secret];
+    for (const candidate of keyCandidates) {
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+
+    throw new ServiceUnavailableError(
+      'Gemini secret JSON does not contain a valid API key.',
+      'GEMINI_SECRET_INVALID'
+    );
+  }
+
+  return trimmed;
+}
+
+/**
+ * Resolves and caches the Gemini API key from AWS Secrets Manager.
+ * Never logs secret values.
+ */
+export async function resolveGeminiApiKeyFromSecretsManager(options?: {
+  secretArn?: string;
+  forceRefresh?: boolean;
+  ttlMs?: number;
+}): Promise<string> {
+  const secretArn = (options?.secretArn ?? env.GEMINI_SECRET_ARN).trim();
+  if (!secretArn) {
+    throw new ServiceUnavailableError(
+      'GEMINI_SECRET_ARN is not configured.',
+      'GEMINI_NOT_CONFIGURED'
+    );
+  }
+
+  const now = Date.now();
+  if (!options?.forceRefresh) {
+    const cached = geminiSecretCache.get(secretArn);
+    if (cached && cached.expiresAtMs > now) {
+      return cached.apiKey;
+    }
+  }
+
+  const existingInFlight = geminiInFlightResolutions.get(secretArn);
+  if (existingInFlight && !options?.forceRefresh) {
+    return existingInFlight;
+  }
+
+  const ttlMs = options?.ttlMs ?? DEFAULT_DATABASE_SECRET_TTL_MS;
+
+  const fetchPromise = (async (): Promise<string> => {
+    try {
+      const client = getSecretsManagerClient();
+      const response = await client.send(
+        new GetSecretValueCommand({ SecretId: secretArn })
+      );
+
+      let rawPayload = '';
+      if (typeof response.SecretString === 'string') {
+        rawPayload = response.SecretString;
+      } else if (response.SecretBinary) {
+        rawPayload = Buffer.from(response.SecretBinary).toString('utf8');
+      }
+
+      const apiKey = parseGeminiSecretPayload(rawPayload);
+      geminiSecretCache.set(secretArn, {
+        apiKey,
+        expiresAtMs: Date.now() + ttlMs,
+      });
+
+      logger.info('GEMINI_SECRET_RESOLVED', 'Resolved Gemini API key from Secrets Manager', {
+        meta: {
+          hasCachedValue: true,
+          ttlMs,
+        },
+      });
+
+      return apiKey;
+    } catch (err) {
+      if (err instanceof ServiceUnavailableError) {
+        throw err;
+      }
+      const errName = err instanceof Error ? err.name : 'SecretsManagerError';
+      logger.error('GEMINI_SECRET_FETCH_FAILED', 'Failed to resolve Gemini secret from Secrets Manager', {
+        meta: {
+          errorName: errName,
+        },
+      });
+      throw new ServiceUnavailableError(
+        'Failed to retrieve Gemini API key from AWS Secrets Manager.',
+        'GEMINI_SECRET_UNAVAILABLE'
+      );
+    } finally {
+      geminiInFlightResolutions.delete(secretArn);
+    }
+  })();
+
+  geminiInFlightResolutions.set(secretArn, fetchPromise);
   return fetchPromise;
 }

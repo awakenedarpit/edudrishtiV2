@@ -4,6 +4,7 @@ import { blockPublicRegistration } from '../middleware/auth';
 import academicsRouter from './academics';
 import adminRouter from './admin';
 import authRouter from './auth';
+import chatRouter from './chat';
 import dashboardRouter from './dashboard';
 import filesRouter from './files';
 import groupsRouter from './groups';
@@ -16,6 +17,7 @@ import peerMatchesRouter from './peerMatches';
 import pyqsRouter from './pyqs';
 import resourcesRouter from './resources';
 import subjectsRouter from './subjects';
+import tutorOnboardingRouter from './tutorOnboarding';
 import usersRouter from './users';
 
 export function mountAuthIdentityRoutes(
@@ -74,6 +76,8 @@ export function mountPeerMatchingApiRoutes(
   router.use('/peer', peerRouter);
   router.use('/peer-matches', peerMatchesRouter);
   router.use('/notifications', notificationsRouter);
+  router.use('/chat', chatRouter);
+  router.use('/tutor-onboarding', tutorOnboardingRouter);
   router.use('/', peerLearningRouter);
   return router;
 }

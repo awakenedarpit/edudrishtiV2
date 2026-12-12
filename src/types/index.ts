@@ -1438,3 +1438,259 @@ export interface PeerCollaborationDetail {
   sessions: CollaborationSession[];
   feedback: CollaborationFeedback[];
 }
+
+// ============================================================================
+// Student AI Chatbot
+// ============================================================================
+
+export type ChatMessageRole = 'user' | 'assistant' | 'system';
+
+export interface ChatSession {
+  id: string;
+  userId: string;
+  title: string;
+  subjectContext?: string;
+  learningLevel?: string;
+  lastMessagePreview?: string;
+  messageCount?: number;
+  lastMessageAt?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  role: ChatMessageRole;
+  content: string;
+  modelUsed?: string;
+  provider?: string;
+  tokenCount?: number;
+  createdAt: string;
+}
+
+export interface CreateChatSessionPayload {
+  title?: string;
+  subjectContext?: string;
+  learningLevel?: string;
+}
+
+export interface UpdateChatSessionPayload {
+  title?: string;
+  subjectContext?: string;
+  learningLevel?: string;
+}
+
+export interface SendChatMessagePayload {
+  content: string;
+}
+
+export interface SendChatMessageResponse {
+  session?: ChatSession;
+  userMessage: ChatMessage;
+  assistantMessage: ChatMessage;
+}
+
+// ============================================================================
+// Become a Tutor, Dynamic Assessment & Admin Review
+// ============================================================================
+
+export type TutorApplicationStatus =
+  | 'PENDING_REVIEW'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'RETAKE_REQUIRED';
+
+export interface TutorSubjectInput {
+  id?: string;
+  subjectId?: string;
+  subjectCode?: string;
+  subjectName: string;
+  topics: string[];
+  academicLevel: string;
+  isVerified?: boolean;
+}
+
+export interface TutorAssessmentQuestion {
+  id: string;
+  questionIndex: number;
+  topic: string;
+  difficulty?: string;
+  questionText: string;
+  options: string[];
+}
+
+export interface TutorAssessmentQuestionReview {
+  id: string;
+  questionIndex: number;
+  topic: string;
+  difficulty?: string;
+  questionText: string;
+  options: string[];
+  selectedOptionIndex: number | null;
+  correctOptionIndex: number;
+  isCorrect: boolean;
+  explanation: string;
+}
+
+export interface TutorTopicPerformance {
+  topic: string;
+  totalQuestions: number;
+  correctCount: number;
+  accuracyPercent: number;
+  status?: string;
+}
+
+export interface TutorAssessmentResult {
+  assessmentId: string;
+  subjectName: string;
+  academicLevel?: string;
+  status: string;
+  attemptNumber: number;
+  maxAttempts?: number;
+  totalQuestions: number;
+  correctCount: number;
+  scorePercent: number;
+  passingScore?: number;
+  reviewScore?: number;
+  passed: boolean;
+  eligibleForReview?: boolean;
+  topicPerformance: TutorTopicPerformance[];
+  questions?: TutorAssessmentQuestionReview[];
+  submittedAt?: string;
+  createdAt?: string;
+}
+
+export interface TutorAssessmentSession {
+  id: string;
+  subjectName: string;
+  academicLevel?: string;
+  topics: string[];
+  status: string;
+  attemptNumber: number;
+  maxAttempts?: number;
+  totalQuestions: number;
+  questions: TutorAssessmentQuestion[];
+  result?: TutorAssessmentResult;
+  createdAt: string;
+  submittedAt?: string | null;
+}
+
+export interface TutorAssessmentSummary {
+  scorePercent: number;
+  totalQuestions: number;
+  correctCount: number;
+  topicPerformance: TutorTopicPerformance[];
+  attemptNumber: number;
+  submittedAt?: string;
+}
+
+export interface TutorApplicationRecord {
+  id: string;
+  studentId: string;
+  studentName?: string;
+  studentEmail?: string;
+  branch?: string;
+  semester?: number;
+  qualification?: string;
+  experience?: string;
+  academicLevels?: string[];
+  preferredLanguages?: string[];
+  tutoringMode?: string;
+  bio?: string;
+  subjects?: TutorSubjectInput[];
+  latestAssessmentId?: string;
+  latestScorePercent?: number;
+  assessmentSummary?: TutorAssessmentSummary;
+  approvalStatus: TutorApplicationStatus;
+  isDiscoverable: boolean;
+  adminNotes?: string;
+  verifiedQualificationNotes?: string;
+  reviewedBy?: string;
+  reviewedAt?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface TutorOnboardingProfile {
+  studentId: string;
+  qualification: string;
+  experience: string;
+  academicLevels: string[];
+  preferredLanguages: string[];
+  tutoringMode: string;
+  bio: string;
+  subjects: TutorSubjectInput[];
+  latestAssessment?: TutorAssessmentResult | null;
+  activeAssessment?: TutorAssessmentSession | null;
+  application?: TutorApplicationRecord | null;
+  attemptsUsed?: number;
+  maxAttempts?: number;
+  updatedAt?: string;
+}
+
+export interface ApprovedTutorDirectoryEntry {
+  id: string;
+  studentId: string;
+  name: string;
+  avatarInitials?: string;
+  branch?: string;
+  semester?: number;
+  qualification?: string;
+  experience?: string;
+  academicLevels: string[];
+  preferredLanguages: string[];
+  tutoringMode?: string;
+  bio?: string;
+  subjects: TutorSubjectInput[];
+  verifiedQualificationNotes?: string;
+  assessmentSummary?: TutorAssessmentSummary;
+  assessmentScore?: number | null;
+  assessmentDate?: string | null;
+  assessmentStatus?: string | null;
+  verifiedFeedback?: Array<{
+    id: string;
+    rating: number;
+    comment?: string;
+    createdAt: string;
+  }>;
+  averageRating?: number | null;
+  feedbackCount?: number;
+  scoreDisclaimer?: string;
+  approvalStatus: TutorApplicationStatus;
+  isDiscoverable: boolean;
+  approvedAt?: string;
+}
+
+export interface SaveTutorPreferencesPayload {
+  qualification: string;
+  experience: string;
+  academicLevels: string[];
+  preferredLanguages: string[];
+  tutoringMode: string;
+  bio: string;
+  subjects: TutorSubjectInput[];
+}
+
+export interface GenerateTutorAssessmentPayload {
+  subjectName: string;
+  subjectId?: string;
+  topics: string[];
+  academicLevel: string;
+  questionCount?: number;
+}
+
+export interface TutorAssessmentAnswerInput {
+  questionId: string;
+  selectedOptionIndex: number;
+}
+
+export interface SubmitTutorAssessmentPayload {
+  answers: TutorAssessmentAnswerInput[];
+}
+
+export interface ReviewTutorApplicationPayload {
+  status: 'APPROVED' | 'REJECTED' | 'RETAKE_REQUIRED';
+  adminNotes?: string;
+  verifiedQualificationNotes?: string;
+}

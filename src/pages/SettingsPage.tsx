@@ -8,6 +8,7 @@ import {
   Cloud,
   Eye,
   EyeOff,
+  GraduationCap,
   Info,
   KeyRound,
   Loader2,
@@ -146,6 +147,18 @@ export function SettingsPage() {
   // Privacy & discoverability local toggles
   const [discoverableProfile, setDiscoverableProfile] = useState(true);
   const [showAvailabilityToMatches, setShowAvailabilityToMatches] = useState(true);
+  const [onboardingRoleMode, setOnboardingRoleMode] = useState<
+    'STUDENT' | 'STUDENT_PLUS_TUTOR'
+  >(() => {
+    try {
+      const saved = window.localStorage.getItem(
+        'edudrishti:onboarding-role-mode'
+      );
+      return saved === 'STUDENT' ? 'STUDENT' : 'STUDENT_PLUS_TUTOR';
+    } catch {
+      return 'STUDENT_PLUS_TUTOR';
+    }
+  });
 
   // Password form state
   const [currentPassword, setCurrentPassword] = useState('');
@@ -304,6 +317,117 @@ export function SettingsPage() {
           </div>
         </dl>
       </section>
+
+      {/* 1.5 Become a Tutor & Onboarding Role Mode (Student only) */}
+      {!isAdmin && (
+        <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-[var(--radius-card)] shadow-[var(--shadow-card)] p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-full bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] shrink-0">
+                <GraduationCap className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-lg font-display font-bold tracking-tight text-[var(--color-text-primary)]">
+                  Onboarding Role Mode &amp; Peer Tutoring
+                </h2>
+                <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
+                  Choose between <strong className="text-[var(--color-text-primary)]">1. Student</strong> and{' '}
+                  <strong className="text-[var(--color-text-primary)]">2. Student + Tutor</strong>. Choosing{' '}
+                  <strong className="text-[var(--color-text-primary)]">Student + Tutor</strong> requires completing &amp; passing the subject qualification assessment before appearing as an assessment-passed tutor.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => navigate('/student/become-tutor')}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full text-xs font-semibold bg-[var(--color-primary)] text-[var(--color-on-primary)] hover:bg-[var(--color-primary-hover)] transition-colors cursor-pointer shrink-0"
+            >
+              <GraduationCap className="w-4 h-4" />
+              Open Tutor Onboarding
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setOnboardingRoleMode('STUDENT');
+                try {
+                  window.localStorage.setItem(
+                    'edudrishti:onboarding-role-mode',
+                    'STUDENT'
+                  );
+                } catch {
+                  // ignore storage errors
+                }
+                addToast('Onboarding Role Mode set to 1. Student.', 'info');
+              }}
+              className={`rounded-[var(--radius-card)] border p-3.5 text-left transition-all cursor-pointer ${
+                onboardingRoleMode === 'STUDENT'
+                  ? 'border-[#0D1B2A] bg-[#F4F1DE]/70 shadow-[var(--shadow-xs)]'
+                  : 'border-[var(--color-border)] bg-[var(--color-surface-low)] hover:bg-[var(--color-bg-surface)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-bold text-[var(--color-text-primary)]">
+                  1. Student
+                </span>
+                {onboardingRoleMode === 'STUDENT' && (
+                  <span className="rounded-full bg-[#0D1B2A] px-2.5 py-0.5 text-[10px] font-semibold text-[#F4F1DE]">
+                    Active
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+                Standard learner experience: join peer study groups and browse approved tutors.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOnboardingRoleMode('STUDENT_PLUS_TUTOR');
+                try {
+                  window.localStorage.setItem(
+                    'edudrishti:onboarding-role-mode',
+                    'STUDENT_PLUS_TUTOR'
+                  );
+                } catch {
+                  // ignore storage errors
+                }
+                addToast(
+                  'Onboarding Role Mode set to 2. Student + Tutor. Complete the subject qualification assessment to appear as an assessment-passed tutor.',
+                  'info'
+                );
+              }}
+              className={`rounded-[var(--radius-card)] border p-3.5 text-left transition-all cursor-pointer ${
+                onboardingRoleMode === 'STUDENT_PLUS_TUTOR'
+                  ? 'border-[#0D1B2A] bg-[#F4F1DE]/70 shadow-[var(--shadow-xs)]'
+                  : 'border-[var(--color-border)] bg-[var(--color-surface-low)] hover:bg-[var(--color-bg-surface)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-bold text-[var(--color-text-primary)]">
+                  2. Student + Tutor
+                </span>
+                {onboardingRoleMode === 'STUDENT_PLUS_TUTOR' && (
+                  <span className="rounded-full bg-[#0D1B2A] px-2.5 py-0.5 text-[10px] font-semibold text-[#F4F1DE]">
+                    Active
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+                Requires completing &amp; passing the subject qualification assessment (80–100% Passed · 60–79% Needs further assessment · Below 60% Retake after cooldown) before appearing as an assessment-passed tutor.
+              </p>
+            </button>
+          </div>
+
+          <p className="text-[11px] text-[var(--color-text-muted)]">
+            Note: Subject assessment quiz results are not a guarantee of teaching ability.
+          </p>
+        </section>
+      )}
 
       {/* 2. AWS Infrastructure & Integration Status */}
       <section className="bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-[var(--radius-card)] shadow-[var(--shadow-card)] p-5 space-y-4">

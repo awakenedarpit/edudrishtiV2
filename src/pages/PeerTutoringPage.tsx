@@ -10,6 +10,7 @@ import { useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeftRight,
+  Award,
   BookOpen,
   CalendarClock,
   CalendarPlus,
@@ -22,6 +23,7 @@ import {
   GraduationCap,
   Handshake,
   Inbox,
+  Languages,
   Loader2,
   MessageSquareHeart,
   PauseCircle,
@@ -30,7 +32,9 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
+  Star,
   UserCheck,
   Users,
   X,
@@ -73,6 +77,7 @@ import {
 import { useAppContext } from '../context/AppContext';
 import { apiClient } from '../services/apiClient';
 import type {
+  ApprovedTutorDirectoryEntry,
   CollaborationStatus,
   CreateLearningOpportunityPayload,
   InterestedStudentItem,
@@ -91,6 +96,7 @@ import type {
 
 type TutoringTab =
   | 'discover'
+  | 'approved-tutors'
   | 'publish'
   | 'my-opportunities'
   | 'interested'
@@ -99,9 +105,107 @@ type TutoringTab =
 
 type CollaborationStatusFilter = 'all' | CollaborationStatus;
 
+const DEFAULT_SCORE_DISCLAIMER =
+  'Subject assessment quiz results measure multiple-choice accuracy only and are not a guarantee of teaching ability.';
+
+const SANDBOX_APPROVED_TUTORS: ApprovedTutorDirectoryEntry[] = [
+  {
+    id: 'sandbox-tutor-1',
+    studentId: 'stu-tutor-1',
+    name: 'Ananya Sharma',
+    avatarInitials: 'AS',
+    branch: 'CSE',
+    semester: 6,
+    qualification: 'B.Tech CSE (3rd Year), Teaching Assistant for Data Structures Lab',
+    experience: '2 semesters mentoring first-year and second-year peers',
+    academicLevels: ['Undergraduate', 'Diploma / Polytechnic'],
+    preferredLanguages: ['English', 'Hindi'],
+    tutoringMode: 'BOTH',
+    bio: 'Focused on intuitive problem-solving in algorithms, recursion, and graph theory.',
+    subjects: [
+      {
+        subjectName: 'Data Structures & Algorithms',
+        academicLevel: 'Undergraduate',
+        topics: ['Trees & Graphs', 'Dynamic Programming', 'Sorting & Searching'],
+      },
+      {
+        subjectName: 'Database Management Systems',
+        academicLevel: 'Undergraduate',
+        topics: ['SQL Joins', 'Normalization', 'Indexing'],
+      },
+    ],
+    verifiedQualificationNotes:
+      'Transcript & TA appointment verified by EduDrishti Administrator.',
+    assessmentScore: 92,
+    assessmentDate: '2026-11-18T10:30:00.000Z',
+    assessmentStatus: 'Passed subject assessment',
+    verifiedFeedback: [
+      {
+        id: 'fb-1',
+        rating: 5,
+        comment: 'Explained DP state transitions with clear dry runs.',
+        createdAt: '2026-11-25T14:20:00.000Z',
+      },
+      {
+        id: 'fb-2',
+        rating: 4.8,
+        comment: 'Very patient during graph traversal practice.',
+        createdAt: '2026-12-01T09:15:00.000Z',
+      },
+    ],
+    averageRating: 4.9,
+    feedbackCount: 2,
+    scoreDisclaimer: DEFAULT_SCORE_DISCLAIMER,
+    approvalStatus: 'APPROVED',
+    isDiscoverable: true,
+    approvedAt: '2026-11-19T08:00:00.000Z',
+  },
+  {
+    id: 'sandbox-tutor-2',
+    studentId: 'stu-tutor-2',
+    name: 'Rohan Kulkarni',
+    avatarInitials: 'RK',
+    branch: 'ECE',
+    semester: 7,
+    qualification: 'B.Tech ECE (4th Year), Peer Mentor for Signals & Linear Algebra',
+    experience: '1.5 years running small-group exam prep pods',
+    academicLevels: ['Undergraduate', 'High School'],
+    preferredLanguages: ['English', 'Marathi', 'Hindi'],
+    tutoringMode: 'GROUP',
+    bio: 'Breaks down abstract transforms and linear algebra into visual step-by-step examples.',
+    subjects: [
+      {
+        subjectName: 'Engineering Mathematics',
+        academicLevel: 'Undergraduate',
+        topics: ['Linear Algebra', 'Laplace Transforms', 'Probability'],
+      },
+    ],
+    verifiedQualificationNotes:
+      'Academic standing and peer mentor endorsement verified.',
+    assessmentScore: 85,
+    assessmentDate: '2026-11-22T16:00:00.000Z',
+    assessmentStatus: 'Passed subject assessment',
+    verifiedFeedback: [
+      {
+        id: 'fb-3',
+        rating: 4.7,
+        comment: 'Great worked examples for eigenvalues and eigenvectors.',
+        createdAt: '2026-12-03T11:45:00.000Z',
+      },
+    ],
+    averageRating: 4.7,
+    feedbackCount: 1,
+    scoreDisclaimer: DEFAULT_SCORE_DISCLAIMER,
+    approvalStatus: 'APPROVED',
+    isDiscoverable: true,
+    approvedAt: '2026-11-23T10:00:00.000Z',
+  },
+];
+
 function isValidTutoringTab(value: string | null): value is TutoringTab {
   return (
     value === 'discover' ||
+    value === 'approved-tutors' ||
     value === 'publish' ||
     value === 'my-opportunities' ||
     value === 'interested' ||
@@ -258,6 +362,12 @@ export function PeerTutoringPage() {
     blockedPeerIds: [],
   });
   const [collaborations, setCollaborations] = useState<PeerCollaboration[]>([]);
+  const [approvedTutors, setApprovedTutors] = useState<
+    ApprovedTutorDirectoryEntry[]
+  >([]);
+  const [approvedTutorQuery, setApprovedTutorQuery] = useState('');
+  const [approvedTutorSubjectFilter, setApprovedTutorSubjectFilter] =
+    useState('ALL');
   const [collaborationFilter, setCollaborationFilter] =
     useState<CollaborationStatusFilter>('all');
   const [refreshingCollaborations, setRefreshingCollaborations] =
@@ -383,12 +493,14 @@ export function PeerTutoringPage() {
       myOppsRes,
       matchesRes,
       collaborationsRes,
+      approvedTutorsRes,
     ] = await Promise.allSettled([
       apiClient.getPeerProfile(),
       apiClient.listTeachingOpportunities(),
       apiClient.listLearningOpportunities({ mine: true, limit: 100 }),
       apiClient.listPeerMatches(),
       apiClient.listPeerCollaborations(),
+      apiClient.listApprovedTutors(),
     ]);
 
     return {
@@ -398,6 +510,7 @@ export function PeerTutoringPage() {
       myOppsRes,
       matchesRes,
       collaborationsRes,
+      approvedTutorsRes,
     };
   }, [isSandboxMode]);
 
@@ -410,6 +523,7 @@ export function PeerTutoringPage() {
 
       if (result.sandbox) {
         setLoadError(null);
+        setApprovedTutors(SANDBOX_APPROVED_TUTORS);
         setPeerProfile((prev) =>
           prev ?? {
             userId: currentUser.id,
@@ -440,6 +554,7 @@ export function PeerTutoringPage() {
         myOppsRes,
         matchesRes,
         collaborationsRes,
+        approvedTutorsRes,
       } = result;
       const errors: string[] = [];
 
@@ -489,6 +604,12 @@ export function PeerTutoringPage() {
 
       if (collaborationsRes.status === 'fulfilled') {
         setCollaborations(collaborationsRes.value);
+      }
+
+      if (approvedTutorsRes.status === 'fulfilled') {
+        setApprovedTutors(approvedTutorsRes.value);
+      } else {
+        setApprovedTutors([]);
       }
 
       setLoadError(errors.length > 0 ? errors.join(' ') : null);
@@ -1105,6 +1226,46 @@ export function PeerTutoringPage() {
 
   const pendingInterestedCount = incomingTeachingMatches.length;
 
+  const approvedTutorSubjects = useMemo(() => {
+    const names = new Set<string>();
+    approvedTutors.forEach((tutor) => {
+      tutor.subjects.forEach((subj) => {
+        if (subj.subjectName?.trim()) names.add(subj.subjectName.trim());
+      });
+    });
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [approvedTutors]);
+
+  const filteredApprovedTutors = useMemo(() => {
+    const q = approvedTutorQuery.trim().toLowerCase();
+    return approvedTutors.filter((tutor) => {
+      if (
+        approvedTutorSubjectFilter !== 'ALL' &&
+        !tutor.subjects.some(
+          (s) => s.subjectName === approvedTutorSubjectFilter
+        )
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        tutor.name.toLowerCase().includes(q) ||
+        (tutor.branch ?? '').toLowerCase().includes(q) ||
+        (tutor.qualification ?? '').toLowerCase().includes(q) ||
+        (tutor.bio ?? '').toLowerCase().includes(q) ||
+        tutor.preferredLanguages.some((lang) =>
+          lang.toLowerCase().includes(q)
+        ) ||
+        tutor.academicLevels.some((lvl) => lvl.toLowerCase().includes(q)) ||
+        tutor.subjects.some(
+          (s) =>
+            s.subjectName.toLowerCase().includes(q) ||
+            s.topics.some((t) => t.toLowerCase().includes(q))
+        )
+      );
+    });
+  }, [approvedTutorQuery, approvedTutorSubjectFilter, approvedTutors]);
+
   const tabs: Array<{
     id: TutoringTab;
     label: string;
@@ -1117,6 +1278,11 @@ export function PeerTutoringPage() {
         discoverOpportunities.length > 0
           ? discoverOpportunities.length
           : undefined,
+    },
+    {
+      id: 'approved-tutors',
+      label: 'Approved Tutors',
+      count: approvedTutors.length > 0 ? approvedTutors.length : undefined,
     },
     {
       id: 'publish',
@@ -1537,6 +1703,316 @@ export function PeerTutoringPage() {
                             <Send className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Request Match</span>
                           </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 1.5: APPROVED TUTORS DIRECTORY */}
+          {activeTab === 'approved-tutors' && (
+            <div className="space-y-5">
+              {/* Disclaimer & Verification Legend */}
+              <div className="rounded-[var(--radius-card-lg)] border border-[#D4C4A8] bg-[#F4F1DE]/70 p-4 text-xs text-[#0D1B2A] space-y-1.5">
+                <div className="flex items-center gap-2 font-bold text-[#1B263B]">
+                  <ShieldCheck className="h-4 w-4 text-[#415A77]" />
+                  <span>Verified Tutor Directory &amp; Credential Transparency</span>
+                </div>
+                <p className="text-[#1B263B]">
+                  Each tutor&apos;s{' '}
+                  <strong>declared qualifications</strong> are self-reported,
+                  while{' '}
+                  <strong>independently verified credentials</strong> reflect
+                  administrator review. Subject assessment scores indicate
+                  multiple-choice subject accuracy only and are{' '}
+                  <strong>not a guarantee of teaching ability</strong>.
+                </p>
+              </div>
+
+              {/* Search & Subject Filter */}
+              <div className="grid grid-cols-1 gap-3 rounded-[var(--radius-card-lg)] border border-[var(--color-border)] bg-[var(--color-bg-surface)] p-4 shadow-[var(--shadow-card)] sm:grid-cols-[1fr_240px]">
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-text-muted)]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={approvedTutorQuery}
+                    onChange={(e) => setApprovedTutorQuery(e.target.value)}
+                    placeholder="Search approved tutors by name, subject, topic, or language..."
+                    className="w-full rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] py-2 pl-9 pr-3 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:border-[var(--color-primary)] focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={approvedTutorSubjectFilter}
+                  onChange={(e) => setApprovedTutorSubjectFilter(e.target.value)}
+                  aria-label="Filter approved tutors by subject"
+                  className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-3 py-2 text-sm text-[var(--color-text-primary)] focus:border-[var(--color-primary)] focus:outline-none"
+                >
+                  <option value="ALL">All subjects</option>
+                  {approvedTutorSubjects.map((subj) => (
+                    <option key={subj} value={subj}>
+                      {subj}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {filteredApprovedTutors.length === 0 ? (
+                <EmptyState
+                  icon={<GraduationCap className="h-8 w-8" />}
+                  title="No approved tutors match your filters"
+                  description="Try clearing your search or subject filter to see all approved peer tutors."
+                  actionLabel="Reset Filters"
+                  onAction={() => {
+                    setApprovedTutorQuery('');
+                    setApprovedTutorSubjectFilter('ALL');
+                  }}
+                />
+              ) : (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {filteredApprovedTutors.map((tutor) => {
+                    const resolvedScore =
+                      tutor.assessmentScore ??
+                      tutor.assessmentSummary?.scorePercent ??
+                      null;
+                    const resolvedDate =
+                      tutor.assessmentDate ??
+                      tutor.assessmentSummary?.submittedAt ??
+                      null;
+                    const resolvedStatus =
+                      tutor.assessmentStatus ??
+                      (resolvedScore != null
+                        ? resolvedScore >= 80
+                          ? 'Passed subject assessment'
+                          : resolvedScore >= 60
+                          ? 'Needs further assessment'
+                          : 'Not passed'
+                        : 'Pending assessment');
+                    const feedbackItems = tutor.verifiedFeedback ?? [];
+                    const feedbackCount =
+                      tutor.feedbackCount ?? feedbackItems.length;
+                    const disclaimerText =
+                      tutor.scoreDisclaimer || DEFAULT_SCORE_DISCLAIMER;
+
+                    return (
+                      <article
+                        key={tutor.id}
+                        className="flex flex-col justify-between gap-4 rounded-[var(--radius-card-lg)] border border-[var(--color-border)] bg-[var(--color-bg-surface)] p-5 shadow-[var(--shadow-card)]"
+                      >
+                        <div className="space-y-4">
+                          {/* Header */}
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="flex items-center gap-3">
+                              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0D1B2A] font-display text-sm font-bold text-[#F4F1DE]">
+                                {tutor.avatarInitials || getInitials(tutor.name)}
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="font-display text-base font-bold text-[var(--color-text-primary)]">
+                                    {tutor.name}
+                                  </h3>
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
+                                    <CheckCircle2 className="h-3 w-3" />
+                                    Approved Tutor
+                                  </span>
+                                </div>
+                                <p className="text-xs text-[var(--color-text-muted)]">
+                                  {[
+                                    tutor.branch,
+                                    tutor.semester
+                                      ? `Sem ${tutor.semester}`
+                                      : null,
+                                    tutor.tutoringMode
+                                      ? `Mode: ${tutor.tutoringMode}`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </p>
+                              </div>
+                            </div>
+
+                            {tutor.averageRating != null && (
+                              <div className="inline-flex items-center gap-1 rounded-full border border-[#D4C4A8] bg-[#F4F1DE]/70 px-2.5 py-1 text-xs font-bold text-[#0D1B2A]">
+                                <Star className="h-3.5 w-3.5 fill-amber-500 text-amber-500" />
+                                <span>{tutor.averageRating.toFixed(1)}</span>
+                                <span className="font-normal text-[#415A77]">
+                                  ({feedbackCount})
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          {tutor.bio && (
+                            <p className="text-xs leading-relaxed text-[var(--color-text-secondary)]">
+                              {tutor.bio}
+                            </p>
+                          )}
+
+                          {/* Selected Subjects & Topics */}
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-bold uppercase tracking-wide text-[#415A77]">
+                              Selected Subjects &amp; Topics
+                            </p>
+                            <div className="space-y-2">
+                              {tutor.subjects.map((subj) => (
+                                <div
+                                  key={`${tutor.id}-${subj.subjectName}`}
+                                  className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-surface-low)] p-2.5"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-xs font-bold text-[var(--color-text-primary)]">
+                                      {subj.subjectName}
+                                    </span>
+                                    <span className="rounded-full bg-[#1B263B]/10 px-2 py-0.5 text-[10px] font-semibold text-[#1B263B]">
+                                      {subj.academicLevel}
+                                    </span>
+                                  </div>
+                                  {subj.topics.length > 0 && (
+                                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                      {subj.topics.map((topic) => (
+                                        <span
+                                          key={topic}
+                                          className="rounded-full border border-[var(--color-border)] bg-[var(--color-bg-surface)] px-2 py-0.5 text-[11px] text-[var(--color-text-secondary)]"
+                                        >
+                                          {topic}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Academic Levels & Teaching Languages */}
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-surface-low)] p-3">
+                              <p className="text-[11px] font-bold uppercase tracking-wide text-[#415A77]">
+                                Academic Levels
+                              </p>
+                              <p className="mt-1 text-xs text-[var(--color-text-primary)]">
+                                {tutor.academicLevels.length > 0
+                                  ? tutor.academicLevels.join(', ')
+                                  : 'Not specified'}
+                              </p>
+                            </div>
+                            <div className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-surface-low)] p-3">
+                              <p className="flex items-center gap-1 text-[11px] font-bold uppercase tracking-wide text-[#415A77]">
+                                <Languages className="h-3.5 w-3.5" />
+                                <span>Teaching Languages</span>
+                              </p>
+                              <p className="mt-1 text-xs text-[var(--color-text-primary)]">
+                                {tutor.preferredLanguages.length > 0
+                                  ? tutor.preferredLanguages.join(', ')
+                                  : 'English'}
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Declared Qualifications vs Independently Verified Credentials */}
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-3">
+                              <p className="text-[11px] font-bold uppercase tracking-wide text-[#778DA9]">
+                                Declared Qualifications (Self-Reported)
+                              </p>
+                              <p className="mt-1 text-xs text-[var(--color-text-primary)]">
+                                {tutor.qualification || 'Not provided'}
+                              </p>
+                              {tutor.experience && (
+                                <p className="mt-1 text-[11px] text-[var(--color-text-muted)]">
+                                  Experience: {tutor.experience}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="rounded-[var(--radius-input)] border border-emerald-300/70 bg-emerald-50/40 p-3">
+                              <p className="flex items-center gap-1 text-[11px] font-bold uppercase tracking-wide text-emerald-900">
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                                <span>Independently Verified Credentials</span>
+                              </p>
+                              <p className="mt-1 text-xs text-[var(--color-text-primary)]">
+                                {tutor.verifiedQualificationNotes ||
+                                  'Verified by EduDrishti Administrator.'}
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Subject Assessment Status + Score + Date */}
+                          <div className="rounded-[var(--radius-input)] border border-[#415A77]/30 bg-[#0D1B2A] p-3.5 text-[#F4F1DE] space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 text-xs font-bold text-[#D4C4A8]">
+                                <Award className="h-4 w-4" />
+                                <span>Subject Assessment</span>
+                              </div>
+                              <span className="rounded-full bg-[#415A77]/45 px-2.5 py-0.5 text-[11px] font-semibold text-[#F4F1DE]">
+                                {resolvedStatus}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-4 text-xs">
+                              <span>
+                                Score:{' '}
+                                <strong className="text-sm text-[#D4C4A8]">
+                                  {resolvedScore != null
+                                    ? `${resolvedScore}%`
+                                    : 'N/A'}
+                                </strong>
+                              </span>
+                              {resolvedDate && (
+                                <span className="text-[#778DA9]">
+                                  Date: {formatShortDate(resolvedDate)}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#778DA9]">
+                              {disclaimerText}
+                            </p>
+                          </div>
+
+                          {/* Verified Student Feedback */}
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-[11px] font-bold uppercase tracking-wide text-[#415A77]">
+                                Verified Student Feedback ({feedbackCount})
+                              </p>
+                            </div>
+                            {feedbackItems.length === 0 ? (
+                              <p className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-surface-low)] px-3 py-2 text-xs text-[var(--color-text-muted)]">
+                                No verified session feedback recorded yet.
+                              </p>
+                            ) : (
+                              <div className="space-y-2">
+                                {feedbackItems.slice(0, 3).map((fb) => (
+                                  <div
+                                    key={fb.id}
+                                    className="rounded-[var(--radius-input)] border border-[var(--color-border)] bg-[var(--color-surface-low)] p-2.5 text-xs"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="inline-flex items-center gap-1 font-bold text-[#0D1B2A]">
+                                        <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                                        {fb.rating.toFixed(1)}
+                                      </span>
+                                      {fb.createdAt && (
+                                        <span className="text-[11px] text-[var(--color-text-muted)]">
+                                          {formatShortDate(fb.createdAt)}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {fb.comment && (
+                                      <p className="mt-1 text-[var(--color-text-secondary)]">
+                                        &ldquo;{fb.comment}&rdquo;
+                                      </p>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </article>
                     );

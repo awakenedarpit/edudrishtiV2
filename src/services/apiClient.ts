@@ -5,9 +5,13 @@ import type {
   AdminAccount,
   AdminDashboardSummary,
   ApprovalStatus,
+  ApprovedTutorDirectoryEntry,
   AuditLogItem,
   AuthUser,
   BranchItem,
+  ChatMessage,
+  ChatMessageRole,
+  ChatSession,
   CollaborationFeedback,
   CollaborationSession,
   CollaborationSessionStatus,
@@ -16,6 +20,7 @@ import type {
   CreateAcademicYearPayload,
   CreateAdminAccountPayload,
   CreateBranchPayload,
+  CreateChatSessionPayload,
   CreateCollaborationSessionPayload,
   CreateGroupPayload,
   CreateLearningOpportunityPayload,
@@ -29,6 +34,7 @@ import type {
   CreateSubjectPayload,
   DocumentAccessScope,
   DocumentRecord,
+  GenerateTutorAssessmentPayload,
   GroupJoinPolicy,
   GroupJoinRequest,
   GroupMemberSummary,
@@ -72,7 +78,11 @@ import type {
   RecommendationType,
   RequestTutoringPayload,
   RespondCollaborationSessionPayload,
+  ReviewTutorApplicationPayload,
+  SaveTutorPreferencesPayload,
   SemesterItem,
+  SendChatMessagePayload,
+  SendChatMessageResponse,
   StructuredLearnTopic,
   StudentAccount,
   StudentDashboardSummary,
@@ -83,12 +93,24 @@ import type {
   SubjectItem,
   SubjectTopicItem,
   SubmitCollaborationFeedbackPayload,
+  SubmitTutorAssessmentPayload,
   TeachTopicEntry,
   TeachingOpportunityFeed,
+  TutorApplicationRecord,
+  TutorApplicationStatus,
+  TutorAssessmentQuestion,
+  TutorAssessmentQuestionReview,
+  TutorAssessmentResult,
+  TutorAssessmentSession,
+  TutorAssessmentSummary,
+  TutorOnboardingProfile,
   TutorProfile,
+  TutorSubjectInput,
+  TutorTopicPerformance,
   TutoringRequest,
   TutoringRequestStatus,
   UpdateAdminAccountPayload,
+  UpdateChatSessionPayload,
   UpdateGroupPayload,
   UpdateLearningOpportunityPayload,
   UpdateStudentAccountPayload,
@@ -5080,4 +5102,849 @@ export const apiClient = {
         : (res as Record<string, unknown>);
     return mapRawCollaborationFeedback(raw);
   },
+
+  // Student AI Chatbot (/api/v1/chat)
+  async listChatSessions(idToken?: string): Promise<ChatSession[]> {
+    const res = await request<
+      Record<string, unknown>[] | { sessions?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
+    >('/chat/sessions', { idToken });
+    const list = Array.isArray(res) ? res : res.sessions ?? res.items ?? [];
+    return list.map(mapRawChatSession);
+  },
+
+  async createChatSession(
+    payload: CreateChatSessionPayload = {},
+    idToken?: string
+  ): Promise<ChatSession> {
+    const res = await request<
+      Record<string, unknown> | { session?: Record<string, unknown> }
+    >('/chat/sessions', {
+      method: 'POST',
+      body: payload,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'session' in res && res.session
+        ? (res.session as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawChatSession(raw);
+  },
+
+  async updateChatSession(
+    sessionId: string,
+    payload: UpdateChatSessionPayload,
+    idToken?: string
+  ): Promise<ChatSession> {
+    const res = await request<
+      Record<string, unknown> | { session?: Record<string, unknown> }
+    >(`/chat/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'PATCH',
+      body: payload,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'session' in res && res.session
+        ? (res.session as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawChatSession(raw);
+  },
+
+  async deleteChatSession(sessionId: string, idToken?: string): Promise<void> {
+    await request<unknown>(`/chat/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      idToken,
+    });
+  },
+
+  async listChatMessages(
+    sessionId: string,
+    idToken?: string
+  ): Promise<ChatMessage[]> {
+    const res = await request<
+      Record<string, unknown>[] | { messages?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
+    >(`/chat/sessions/${encodeURIComponent(sessionId)}/messages`, { idToken });
+    const list = Array.isArray(res) ? res : res.messages ?? res.items ?? [];
+    return list.map(mapRawChatMessage);
+  },
+
+  async sendChatMessage(
+    sessionId: string,
+    payload: SendChatMessagePayload | string,
+    idToken?: string
+  ): Promise<SendChatMessageResponse> {
+    const body = typeof payload === 'string' ? { content: payload } : payload;
+    const res = await request<Record<string, unknown>>(
+      `/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: 'POST',
+        body,
+        idToken,
+      }
+    );
+    const rawUser =
+      (res.userMessage as Record<string, unknown> | undefined) ??
+      (res.user_message as Record<string, unknown> | undefined) ??
+      {};
+    const rawAssistant =
+      (res.assistantMessage as Record<string, unknown> | undefined) ??
+      (res.assistant_message as Record<string, unknown> | undefined) ??
+      {};
+    return {
+      session: res.session
+        ? mapRawChatSession(res.session as Record<string, unknown>)
+        : undefined,
+      userMessage: mapRawChatMessage(rawUser),
+      assistantMessage: mapRawChatMessage(rawAssistant),
+    };
+  },
+
+  // Become a Tutor, Dynamic Assessment & Admin Review (/api/v1/tutor-onboarding)
+  async getTutorOnboardingProfile(
+    idToken?: string
+  ): Promise<TutorOnboardingProfile> {
+    const res = await request<Record<string, unknown>>(
+      '/tutor-onboarding/profile',
+      { idToken }
+    );
+    return mapRawTutorOnboardingProfile(res);
+  },
+
+  async saveTutorPreferences(
+    payload: SaveTutorPreferencesPayload,
+    idToken?: string
+  ): Promise<TutorOnboardingProfile> {
+    const res = await request<Record<string, unknown>>(
+      '/tutor-onboarding/preferences',
+      {
+        method: 'PUT',
+        body: payload,
+        idToken,
+      }
+    );
+    return mapRawTutorOnboardingProfile(res);
+  },
+
+  async generateTutorAssessment(
+    payload: GenerateTutorAssessmentPayload,
+    idToken?: string
+  ): Promise<TutorAssessmentSession> {
+    const res = await request<
+      Record<string, unknown> | { assessment?: Record<string, unknown> }
+    >('/tutor-onboarding/assessments/generate', {
+      method: 'POST',
+      body: payload,
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'assessment' in res && res.assessment
+        ? {
+            ...(res.assessment as Record<string, unknown>),
+            ...('questions' in res && Array.isArray(res.questions)
+              ? { questions: res.questions }
+              : {}),
+            ...('maxAttempts' in res && res.maxAttempts != null
+              ? { maxAttempts: res.maxAttempts }
+              : {}),
+          }
+        : (res as Record<string, unknown>);
+    return mapRawTutorAssessmentSession(raw);
+  },
+
+  async submitTutorAssessment(
+    assessmentId: string,
+    payload: SubmitTutorAssessmentPayload,
+    idToken?: string
+  ): Promise<TutorAssessmentResult> {
+    const res = await request<
+      Record<string, unknown> | { result?: Record<string, unknown> }
+    >(
+      `/tutor-onboarding/assessments/${encodeURIComponent(assessmentId)}/submit`,
+      {
+        method: 'POST',
+        body: payload,
+        idToken,
+      }
+    );
+    const raw =
+      res && typeof res === 'object' && 'result' in res && res.result
+        ? (res.result as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawTutorAssessmentResult(raw);
+  },
+
+  async getTutorAssessment(
+    assessmentId: string,
+    idToken?: string
+  ): Promise<TutorAssessmentSession> {
+    const res = await request<
+      Record<string, unknown> | { assessment?: Record<string, unknown> }
+    >(`/tutor-onboarding/assessments/${encodeURIComponent(assessmentId)}`, {
+      idToken,
+    });
+    const raw =
+      res && typeof res === 'object' && 'assessment' in res && res.assessment
+        ? {
+            ...(res.assessment as Record<string, unknown>),
+            ...('questions' in res && Array.isArray(res.questions)
+              ? { questions: res.questions }
+              : {}),
+            ...('maxAttempts' in res && res.maxAttempts != null
+              ? { maxAttempts: res.maxAttempts }
+              : {}),
+          }
+        : (res as Record<string, unknown>);
+    return mapRawTutorAssessmentSession(raw);
+  },
+
+  async getTutorApplication(
+    idToken?: string
+  ): Promise<TutorApplicationRecord | null> {
+    const res = await request<
+      Record<string, unknown> | { application?: Record<string, unknown> | null }
+    >('/tutor-onboarding/application', { idToken });
+    if (!res) return null;
+    if ('application' in res) {
+      return res.application
+        ? mapRawTutorApplicationRecord(
+            res.application as Record<string, unknown>
+          )
+        : null;
+    }
+    const raw = res as Record<string, unknown>;
+    if (!raw.id && !raw.studentId && !raw.student_id) return null;
+    return mapRawTutorApplicationRecord(raw);
+  },
+
+  async listApprovedTutors(
+    idToken?: string
+  ): Promise<ApprovedTutorDirectoryEntry[]> {
+    const res = await request<
+      Record<string, unknown>[] | { tutors?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
+    >('/tutor-onboarding/approved', { idToken });
+    const list = Array.isArray(res) ? res : res.tutors ?? res.items ?? [];
+    return list.map(mapRawApprovedTutorDirectoryEntry);
+  },
+
+  async listAdminTutorApplications(
+    status?: TutorApplicationStatus | 'ALL',
+    idToken?: string
+  ): Promise<TutorApplicationRecord[]> {
+    const query =
+      status && status !== 'ALL'
+        ? `?status=${encodeURIComponent(status)}`
+        : '';
+    const res = await request<
+      Record<string, unknown>[] | { applications?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
+    >(`/tutor-onboarding/admin/applications${query}`, { idToken });
+    const list = Array.isArray(res)
+      ? res
+      : res.applications ?? res.items ?? [];
+    return list.map(mapRawTutorApplicationRecord);
+  },
+
+  async reviewTutorApplication(
+    applicationId: string,
+    payload: ReviewTutorApplicationPayload,
+    idToken?: string
+  ): Promise<TutorApplicationRecord> {
+    const res = await request<
+      Record<string, unknown> | { application?: Record<string, unknown> }
+    >(
+      `/tutor-onboarding/admin/applications/${encodeURIComponent(applicationId)}/review`,
+      {
+        method: 'PATCH',
+        body: payload,
+        idToken,
+      }
+    );
+    const raw =
+      res && typeof res === 'object' && 'application' in res && res.application
+        ? (res.application as Record<string, unknown>)
+        : (res as Record<string, unknown>);
+    return mapRawTutorApplicationRecord(raw);
+  },
 };
+
+function mapRawChatSession(raw: Record<string, unknown>): ChatSession {
+  return {
+    id: String(raw.id ?? ''),
+    userId: String(raw.userId ?? raw.user_id ?? ''),
+    title: String(raw.title ?? 'New Study Chat'),
+    subjectContext:
+      raw.subjectContext != null
+        ? String(raw.subjectContext)
+        : raw.subject_context != null
+          ? String(raw.subject_context)
+          : undefined,
+    learningLevel:
+      raw.learningLevel != null
+        ? String(raw.learningLevel)
+        : raw.learning_level != null
+          ? String(raw.learning_level)
+          : undefined,
+    lastMessagePreview:
+      raw.lastMessagePreview != null
+        ? String(raw.lastMessagePreview)
+        : raw.last_message_preview != null
+          ? String(raw.last_message_preview)
+          : undefined,
+    messageCount:
+      typeof (raw.messageCount ?? raw.message_count) === 'number'
+        ? Number(raw.messageCount ?? raw.message_count)
+        : undefined,
+    lastMessageAt:
+      raw.lastMessageAt != null
+        ? String(raw.lastMessageAt)
+        : raw.last_message_at != null
+          ? String(raw.last_message_at)
+          : undefined,
+    createdAt: String(
+      raw.createdAt ?? raw.created_at ?? new Date().toISOString()
+    ),
+    updatedAt:
+      raw.updatedAt != null
+        ? String(raw.updatedAt)
+        : raw.updated_at != null
+          ? String(raw.updated_at)
+          : undefined,
+  };
+}
+
+function mapRawChatMessage(raw: Record<string, unknown>): ChatMessage {
+  const roleRaw = String(raw.role ?? 'assistant').toLowerCase();
+  const role: ChatMessageRole =
+    roleRaw === 'user' || roleRaw === 'system' ? roleRaw : 'assistant';
+  return {
+    id: String(raw.id ?? ''),
+    sessionId: String(raw.sessionId ?? raw.session_id ?? ''),
+    role,
+    content: String(raw.content ?? ''),
+    modelUsed:
+      raw.modelUsed != null
+        ? String(raw.modelUsed)
+        : raw.model_used != null
+          ? String(raw.model_used)
+          : undefined,
+    provider: raw.provider != null ? String(raw.provider) : undefined,
+    tokenCount:
+      typeof (raw.tokenCount ?? raw.token_count) === 'number'
+        ? Number(raw.tokenCount ?? raw.token_count)
+        : undefined,
+    createdAt: String(
+      raw.createdAt ?? raw.created_at ?? new Date().toISOString()
+    ),
+  };
+}
+
+function mapRawTutorSubject(raw: Record<string, unknown>): TutorSubjectInput {
+  const topicsRaw = raw.topics;
+  return {
+    id: raw.id != null ? String(raw.id) : undefined,
+    subjectId:
+      raw.subjectId != null
+        ? String(raw.subjectId)
+        : raw.subject_id != null
+          ? String(raw.subject_id)
+          : undefined,
+    subjectCode:
+      raw.subjectCode != null
+        ? String(raw.subjectCode)
+        : raw.subject_code != null
+          ? String(raw.subject_code)
+          : undefined,
+    subjectName: String(raw.subjectName ?? raw.subject_name ?? ''),
+    topics: Array.isArray(topicsRaw) ? topicsRaw.map(String) : [],
+    academicLevel: String(
+      raw.academicLevel ?? raw.academic_level ?? 'Undergraduate'
+    ),
+    isVerified:
+      typeof (raw.isVerified ?? raw.is_verified) === 'boolean'
+        ? Boolean(raw.isVerified ?? raw.is_verified)
+        : undefined,
+  };
+}
+
+function mapRawTutorTopicPerformance(
+  raw: Record<string, unknown>
+): TutorTopicPerformance {
+  return {
+    topic: String(raw.topic ?? 'General'),
+    totalQuestions: Number(raw.totalQuestions ?? raw.total_questions ?? 0),
+    correctCount: Number(raw.correctCount ?? raw.correct_count ?? 0),
+    accuracyPercent: Number(
+      raw.accuracyPercent ?? raw.accuracy_percent ?? 0
+    ),
+    status: raw.status != null ? String(raw.status) : undefined,
+  };
+}
+
+function mapRawTutorAssessmentQuestion(
+  raw: Record<string, unknown>,
+  idx: number
+): TutorAssessmentQuestion {
+  const optionsRaw = raw.options;
+  return {
+    id: String(raw.id ?? ''),
+    questionIndex: Number(raw.questionIndex ?? raw.question_index ?? idx),
+    topic: String(raw.topic ?? 'General'),
+    difficulty: raw.difficulty != null ? String(raw.difficulty) : undefined,
+    questionText: String(raw.questionText ?? raw.question_text ?? ''),
+    options: Array.isArray(optionsRaw) ? optionsRaw.map(String) : [],
+  };
+}
+
+function mapRawTutorAssessmentQuestionReview(
+  raw: Record<string, unknown>,
+  idx: number
+): TutorAssessmentQuestionReview {
+  const optionsRaw = raw.options;
+  const sel = raw.selectedOptionIndex ?? raw.selected_option_index;
+  return {
+    id: String(raw.id ?? ''),
+    questionIndex: Number(raw.questionIndex ?? raw.question_index ?? idx),
+    topic: String(raw.topic ?? 'General'),
+    difficulty: raw.difficulty != null ? String(raw.difficulty) : undefined,
+    questionText: String(raw.questionText ?? raw.question_text ?? ''),
+    options: Array.isArray(optionsRaw) ? optionsRaw.map(String) : [],
+    selectedOptionIndex: typeof sel === 'number' ? sel : null,
+    correctOptionIndex: Number(
+      raw.correctOptionIndex ?? raw.correct_option_index ?? 0
+    ),
+    isCorrect: Boolean(raw.isCorrect ?? raw.is_correct),
+    explanation: String(raw.explanation ?? ''),
+  };
+}
+
+function mapRawTutorAssessmentResult(
+  raw: Record<string, unknown>
+): TutorAssessmentResult {
+  const perfRaw = raw.topicPerformance ?? raw.topic_performance;
+  const questionsRaw = raw.questions;
+  return {
+    assessmentId: String(raw.assessmentId ?? raw.assessment_id ?? raw.id ?? ''),
+    subjectName: String(raw.subjectName ?? raw.subject_name ?? ''),
+    academicLevel:
+      raw.academicLevel != null
+        ? String(raw.academicLevel)
+        : raw.academic_level != null
+          ? String(raw.academic_level)
+          : undefined,
+    status: String(raw.status ?? 'SUBMITTED'),
+    attemptNumber: Number(raw.attemptNumber ?? raw.attempt_number ?? 1),
+    maxAttempts:
+      typeof (raw.maxAttempts ?? raw.max_attempts) === 'number'
+        ? Number(raw.maxAttempts ?? raw.max_attempts)
+        : undefined,
+    totalQuestions: Number(raw.totalQuestions ?? raw.total_questions ?? 0),
+    correctCount: Number(raw.correctCount ?? raw.correct_count ?? 0),
+    scorePercent: Number(raw.scorePercent ?? raw.score_percent ?? 0),
+    passingScore:
+      typeof (raw.passingScore ?? raw.passing_score) === 'number'
+        ? Number(raw.passingScore ?? raw.passing_score)
+        : undefined,
+    reviewScore:
+      typeof (raw.reviewScore ?? raw.review_score) === 'number'
+        ? Number(raw.reviewScore ?? raw.review_score)
+        : undefined,
+    passed: Boolean(raw.passed),
+    eligibleForReview:
+      typeof (raw.eligibleForReview ?? raw.eligible_for_review) === 'boolean'
+        ? Boolean(raw.eligibleForReview ?? raw.eligible_for_review)
+        : undefined,
+    topicPerformance: Array.isArray(perfRaw)
+      ? perfRaw.map((p) =>
+          mapRawTutorTopicPerformance(p as Record<string, unknown>)
+        )
+      : [],
+    questions: Array.isArray(questionsRaw)
+      ? questionsRaw.map((q, i) =>
+          mapRawTutorAssessmentQuestionReview(q as Record<string, unknown>, i)
+        )
+      : undefined,
+    submittedAt:
+      raw.submittedAt != null
+        ? String(raw.submittedAt)
+        : raw.submitted_at != null
+          ? String(raw.submitted_at)
+          : undefined,
+    createdAt:
+      raw.createdAt != null
+        ? String(raw.createdAt)
+        : raw.created_at != null
+          ? String(raw.created_at)
+          : undefined,
+  };
+}
+
+function mapRawTutorAssessmentSession(
+  raw: Record<string, unknown>
+): TutorAssessmentSession {
+  const topicsRaw = raw.topics;
+  const questionsRaw = raw.questions;
+  const resultRaw = raw.result;
+  return {
+    id: String(raw.id ?? raw.assessmentId ?? raw.assessment_id ?? ''),
+    subjectName: String(raw.subjectName ?? raw.subject_name ?? ''),
+    academicLevel:
+      raw.academicLevel != null
+        ? String(raw.academicLevel)
+        : raw.academic_level != null
+          ? String(raw.academic_level)
+          : undefined,
+    topics: Array.isArray(topicsRaw) ? topicsRaw.map(String) : [],
+    status: String(raw.status ?? 'IN_PROGRESS'),
+    attemptNumber: Number(raw.attemptNumber ?? raw.attempt_number ?? 1),
+    maxAttempts:
+      typeof (raw.maxAttempts ?? raw.max_attempts) === 'number'
+        ? Number(raw.maxAttempts ?? raw.max_attempts)
+        : undefined,
+    totalQuestions: Number(
+      raw.totalQuestions ??
+        raw.total_questions ??
+        (Array.isArray(questionsRaw) ? questionsRaw.length : 0)
+    ),
+    questions: Array.isArray(questionsRaw)
+      ? questionsRaw.map((q, i) =>
+          mapRawTutorAssessmentQuestion(q as Record<string, unknown>, i)
+        )
+      : [],
+    result:
+      resultRaw && typeof resultRaw === 'object'
+        ? mapRawTutorAssessmentResult(resultRaw as Record<string, unknown>)
+        : undefined,
+    createdAt: String(
+      raw.createdAt ?? raw.created_at ?? new Date().toISOString()
+    ),
+    submittedAt:
+      raw.submittedAt != null
+        ? String(raw.submittedAt)
+        : raw.submitted_at != null
+          ? String(raw.submitted_at)
+          : null,
+  };
+}
+
+function normalizeTutorApplicationStatus(raw?: unknown): TutorApplicationStatus {
+  const upper = String(raw ?? 'PENDING_REVIEW').toUpperCase();
+  if (
+    upper === 'APPROVED' ||
+    upper === 'REJECTED' ||
+    upper === 'RETAKE_REQUIRED'
+  ) {
+    return upper;
+  }
+  return 'PENDING_REVIEW';
+}
+
+function mapRawTutorAssessmentSummary(
+  raw: Record<string, unknown>
+): TutorAssessmentSummary {
+  const perfRaw = raw.topicPerformance ?? raw.topic_performance;
+  return {
+    scorePercent: Number(raw.scorePercent ?? raw.score_percent ?? 0),
+    totalQuestions: Number(raw.totalQuestions ?? raw.total_questions ?? 0),
+    correctCount: Number(raw.correctCount ?? raw.correct_count ?? 0),
+    topicPerformance: Array.isArray(perfRaw)
+      ? perfRaw.map((p) =>
+          mapRawTutorTopicPerformance(p as Record<string, unknown>)
+        )
+      : [],
+    attemptNumber: Number(raw.attemptNumber ?? raw.attempt_number ?? 1),
+    submittedAt:
+      raw.submittedAt != null
+        ? String(raw.submittedAt)
+        : raw.submitted_at != null
+          ? String(raw.submitted_at)
+          : undefined,
+  };
+}
+
+function mapRawTutorApplicationRecord(
+  raw: Record<string, unknown>
+): TutorApplicationRecord {
+  const subjectsRaw = raw.subjects;
+  const summaryRaw = raw.assessmentSummary ?? raw.assessment_summary;
+  const academicLevelsRaw = raw.academicLevels ?? raw.academic_levels;
+  const languagesRaw = raw.preferredLanguages ?? raw.preferred_languages;
+  return {
+    id: String(raw.id ?? ''),
+    studentId: String(raw.studentId ?? raw.student_id ?? ''),
+    studentName:
+      raw.studentName != null
+        ? String(raw.studentName)
+        : raw.student_name != null
+          ? String(raw.student_name)
+          : undefined,
+    studentEmail:
+      raw.studentEmail != null
+        ? String(raw.studentEmail)
+        : raw.student_email != null
+          ? String(raw.student_email)
+          : undefined,
+    branch: raw.branch != null ? String(raw.branch) : undefined,
+    semester:
+      typeof raw.semester === 'number' ? raw.semester : undefined,
+    qualification:
+      raw.qualification != null ? String(raw.qualification) : undefined,
+    experience: raw.experience != null ? String(raw.experience) : undefined,
+    academicLevels: Array.isArray(academicLevelsRaw)
+      ? academicLevelsRaw.map(String)
+      : undefined,
+    preferredLanguages: Array.isArray(languagesRaw)
+      ? languagesRaw.map(String)
+      : undefined,
+    tutoringMode:
+      raw.tutoringMode != null
+        ? String(raw.tutoringMode)
+        : raw.tutoring_mode != null
+          ? String(raw.tutoring_mode)
+          : undefined,
+    bio: raw.bio != null ? String(raw.bio) : undefined,
+    subjects: Array.isArray(subjectsRaw)
+      ? subjectsRaw.map((s) => mapRawTutorSubject(s as Record<string, unknown>))
+      : undefined,
+    latestAssessmentId:
+      raw.latestAssessmentId != null
+        ? String(raw.latestAssessmentId)
+        : raw.latest_assessment_id != null
+          ? String(raw.latest_assessment_id)
+          : undefined,
+    latestScorePercent:
+      typeof (raw.latestScorePercent ?? raw.latest_score_percent) === 'number'
+        ? Number(raw.latestScorePercent ?? raw.latest_score_percent)
+        : undefined,
+    assessmentSummary:
+      summaryRaw && typeof summaryRaw === 'object'
+        ? mapRawTutorAssessmentSummary(summaryRaw as Record<string, unknown>)
+        : undefined,
+    approvalStatus: normalizeTutorApplicationStatus(
+      raw.approvalStatus ?? raw.approval_status
+    ),
+    isDiscoverable: Boolean(raw.isDiscoverable ?? raw.is_discoverable),
+    adminNotes:
+      raw.adminNotes != null
+        ? String(raw.adminNotes)
+        : raw.admin_notes != null
+          ? String(raw.admin_notes)
+          : undefined,
+    verifiedQualificationNotes:
+      raw.verifiedQualificationNotes != null
+        ? String(raw.verifiedQualificationNotes)
+        : raw.verified_qualification_notes != null
+          ? String(raw.verified_qualification_notes)
+          : undefined,
+    reviewedBy:
+      raw.reviewedBy != null
+        ? String(raw.reviewedBy)
+        : raw.reviewed_by != null
+          ? String(raw.reviewed_by)
+          : undefined,
+    reviewedAt:
+      raw.reviewedAt != null
+        ? String(raw.reviewedAt)
+        : raw.reviewed_at != null
+          ? String(raw.reviewed_at)
+          : null,
+    createdAt: String(
+      raw.createdAt ?? raw.created_at ?? new Date().toISOString()
+    ),
+    updatedAt:
+      raw.updatedAt != null
+        ? String(raw.updatedAt)
+        : raw.updated_at != null
+          ? String(raw.updated_at)
+          : undefined,
+  };
+}
+
+function mapRawTutorOnboardingProfile(
+  raw: Record<string, unknown>
+): TutorOnboardingProfile {
+  const profileRaw =
+    raw.profile && typeof raw.profile === 'object'
+      ? (raw.profile as Record<string, unknown>)
+      : raw;
+  const subjectsRaw = raw.subjects ?? profileRaw.subjects;
+  const academicLevelsRaw =
+    profileRaw.academicLevels ?? profileRaw.academic_levels;
+  const languagesRaw =
+    profileRaw.preferredLanguages ?? profileRaw.preferred_languages;
+  const latestAssessmentRaw =
+    raw.latestAssessment ?? raw.latest_assessment;
+  const activeAssessmentRaw =
+    raw.activeAssessment ?? raw.active_assessment;
+  const applicationRaw = raw.application;
+
+  return {
+    studentId: String(profileRaw.studentId ?? profileRaw.student_id ?? ''),
+    qualification: String(profileRaw.qualification ?? ''),
+    experience: String(profileRaw.experience ?? ''),
+    academicLevels: Array.isArray(academicLevelsRaw)
+      ? academicLevelsRaw.map(String)
+      : [],
+    preferredLanguages: Array.isArray(languagesRaw)
+      ? languagesRaw.map(String)
+      : [],
+    tutoringMode: String(
+      profileRaw.tutoringMode ?? profileRaw.tutoring_mode ?? 'Hybrid'
+    ),
+    bio: String(profileRaw.bio ?? ''),
+    subjects: Array.isArray(subjectsRaw)
+      ? subjectsRaw.map((s) => mapRawTutorSubject(s as Record<string, unknown>))
+      : [],
+    latestAssessment:
+      latestAssessmentRaw && typeof latestAssessmentRaw === 'object'
+        ? mapRawTutorAssessmentResult(
+            latestAssessmentRaw as Record<string, unknown>
+          )
+        : null,
+    activeAssessment:
+      activeAssessmentRaw && typeof activeAssessmentRaw === 'object'
+        ? mapRawTutorAssessmentSession(
+            activeAssessmentRaw as Record<string, unknown>
+          )
+        : null,
+    application:
+      applicationRaw && typeof applicationRaw === 'object'
+        ? mapRawTutorApplicationRecord(
+            applicationRaw as Record<string, unknown>
+          )
+        : null,
+    attemptsUsed:
+      typeof (raw.attemptsUsed ?? raw.attempts_used) === 'number'
+        ? Number(raw.attemptsUsed ?? raw.attempts_used)
+        : undefined,
+    maxAttempts:
+      typeof (raw.maxAttempts ?? raw.max_attempts) === 'number'
+        ? Number(raw.maxAttempts ?? raw.max_attempts)
+        : undefined,
+    updatedAt:
+      profileRaw.updatedAt != null
+        ? String(profileRaw.updatedAt)
+        : profileRaw.updated_at != null
+          ? String(profileRaw.updated_at)
+          : undefined,
+  };
+}
+
+function mapRawApprovedTutorDirectoryEntry(
+  raw: Record<string, unknown>
+): ApprovedTutorDirectoryEntry {
+  const name = String(raw.name ?? raw.studentName ?? raw.student_name ?? 'Tutor');
+  const academicLevelsRaw = raw.academicLevels ?? raw.academic_levels;
+  const languagesRaw = raw.preferredLanguages ?? raw.preferred_languages;
+  const subjectsRaw = raw.subjects;
+  const summaryRaw = raw.assessmentSummary ?? raw.assessment_summary;
+  const assessmentScoreRaw =
+    raw.assessmentScore !== undefined
+      ? raw.assessmentScore
+      : raw.assessment_score;
+  const assessmentDateRaw =
+    raw.assessmentDate !== undefined ? raw.assessmentDate : raw.assessment_date;
+  const assessmentStatusRaw =
+    raw.assessmentStatus !== undefined
+      ? raw.assessmentStatus
+      : raw.assessment_status;
+  const verifiedFeedbackRaw = raw.verifiedFeedback ?? raw.verified_feedback;
+  const averageRatingRaw =
+    raw.averageRating !== undefined ? raw.averageRating : raw.average_rating;
+  const feedbackCountRaw = raw.feedbackCount ?? raw.feedback_count;
+  const scoreDisclaimerRaw = raw.scoreDisclaimer ?? raw.score_disclaimer;
+
+  return {
+    id: String(raw.id ?? raw.studentId ?? raw.student_id ?? ''),
+    studentId: String(raw.studentId ?? raw.student_id ?? raw.id ?? ''),
+    name,
+    avatarInitials: String(
+      raw.avatarInitials ?? raw.avatar_initials ?? getInitials(name)
+    ),
+    branch: raw.branch != null ? String(raw.branch) : undefined,
+    semester: typeof raw.semester === 'number' ? raw.semester : undefined,
+    qualification:
+      raw.qualification != null ? String(raw.qualification) : undefined,
+    experience: raw.experience != null ? String(raw.experience) : undefined,
+    academicLevels: Array.isArray(academicLevelsRaw)
+      ? academicLevelsRaw.map(String)
+      : [],
+    preferredLanguages: Array.isArray(languagesRaw)
+      ? languagesRaw.map(String)
+      : [],
+    tutoringMode:
+      raw.tutoringMode != null
+        ? String(raw.tutoringMode)
+        : raw.tutoring_mode != null
+          ? String(raw.tutoring_mode)
+          : undefined,
+    bio: raw.bio != null ? String(raw.bio) : undefined,
+    subjects: Array.isArray(subjectsRaw)
+      ? subjectsRaw.map((s) => mapRawTutorSubject(s as Record<string, unknown>))
+      : [],
+    verifiedQualificationNotes:
+      raw.verifiedQualificationNotes != null
+        ? String(raw.verifiedQualificationNotes)
+        : raw.verified_qualification_notes != null
+          ? String(raw.verified_qualification_notes)
+          : undefined,
+    assessmentSummary:
+      summaryRaw && typeof summaryRaw === 'object'
+        ? mapRawTutorAssessmentSummary(summaryRaw as Record<string, unknown>)
+        : undefined,
+    assessmentScore:
+      assessmentScoreRaw === null
+        ? null
+        : typeof assessmentScoreRaw === 'number'
+          ? assessmentScoreRaw
+          : assessmentScoreRaw != null && !Number.isNaN(Number(assessmentScoreRaw))
+            ? Number(assessmentScoreRaw)
+            : undefined,
+    assessmentDate:
+      assessmentDateRaw === null
+        ? null
+        : assessmentDateRaw != null
+          ? String(assessmentDateRaw)
+          : undefined,
+    assessmentStatus:
+      assessmentStatusRaw === null
+        ? null
+        : assessmentStatusRaw != null
+          ? String(assessmentStatusRaw)
+          : undefined,
+    verifiedFeedback: Array.isArray(verifiedFeedbackRaw)
+      ? verifiedFeedbackRaw.map((item) => {
+          const rec = item as Record<string, unknown>;
+          return {
+            id: String(rec.id ?? ''),
+            rating: Number(rec.rating ?? 0),
+            comment: rec.comment != null ? String(rec.comment) : undefined,
+            createdAt: String(rec.createdAt ?? rec.created_at ?? ''),
+          };
+        })
+      : undefined,
+    averageRating:
+      averageRatingRaw === null
+        ? null
+        : typeof averageRatingRaw === 'number'
+          ? averageRatingRaw
+          : averageRatingRaw != null && !Number.isNaN(Number(averageRatingRaw))
+            ? Number(averageRatingRaw)
+            : undefined,
+    feedbackCount:
+      typeof feedbackCountRaw === 'number'
+        ? feedbackCountRaw
+        : feedbackCountRaw != null && !Number.isNaN(Number(feedbackCountRaw))
+          ? Number(feedbackCountRaw)
+          : undefined,
+    scoreDisclaimer:
+      scoreDisclaimerRaw != null ? String(scoreDisclaimerRaw) : undefined,
+    approvalStatus: normalizeTutorApplicationStatus(
+      raw.approvalStatus ?? raw.approval_status ?? 'APPROVED'
+    ),
+    isDiscoverable: Boolean(raw.isDiscoverable ?? raw.is_discoverable ?? true),
+    approvedAt:
+      raw.approvedAt != null
+        ? String(raw.approvedAt)
+        : raw.approved_at != null
+          ? String(raw.approved_at)
+          : undefined,
+  };
+}

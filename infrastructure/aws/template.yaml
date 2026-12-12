@@ -142,6 +142,38 @@ Parameters:
       - eventbridge
     Description: Phase 5 notification event dispatch mode (local in-process or Amazon EventBridge).
 
+  TutorPassingScore:
+    Type: Number
+    Default: 80
+    MinValue: 0
+    MaxValue: 100
+    Description: Minimum non-secret assessment score threshold for automatic tutor onboarding approval.
+
+  TutorReviewScore:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 100
+    Description: Minimum non-secret assessment score threshold for manual tutor onboarding review.
+
+  TutorRetakeCooldownMinutes:
+    Type: Number
+    Default: 30
+    MinValue: 0
+    Description: Cooldown duration in minutes before a tutor onboarding assessment can be retaken.
+
+  GeminiSecretArn:
+    Type: String
+    Default: ''
+    Description: >
+      Optional AWS Secrets Manager secret ARN holding the Gemini API key for
+      PeerMatchingApiFunction.
+
+  GeminiModel:
+    Type: String
+    Default: 'gemini-3.5-flash-lite'
+    Description: Gemini model identifier used by PeerMatchingApiFunction when AI_PROVIDER=gemini.
+
 Mappings:
   EnvConfigMap:
     development:
@@ -150,24 +182,28 @@ Mappings:
       ThrottlingBurstLimit: 50
       ThrottlingRateLimit: 25
       DbPoolMax: '2'
+      AiProvider: mock
     staging:
       NodeEnv: production
       LogRetentionDays: 30
       ThrottlingBurstLimit: 100
       ThrottlingRateLimit: 50
       DbPoolMax: '2'
+      AiProvider: gemini
     production:
       NodeEnv: production
       LogRetentionDays: 90
       ThrottlingBurstLimit: 200
       ThrottlingRateLimit: 100
       DbPoolMax: '2'
+      AiProvider: gemini
 
 Conditions:
   HasCustomDomain: !And
     - !Not [!Equals [!Ref CustomDomainName, '']]
     - !Not [!Equals [!Ref AcmCertificateArn, '']]
   HasDatabaseSecretArn: !Not [!Equals [!Ref DatabaseSecretArn, '']]
+  HasGeminiSecretArn: !Not [!Equals [!Ref GeminiSecretArn, '']]
   HasKmsKeyArn: !Not [!Equals [!Ref KmsKeyArn, '']]
   HasSesEnabled: !Equals [!Ref SesEnabled, 'true']
   HasSesSenderEmail: !Not [!Equals [!Ref SesSenderEmail, '']]
@@ -478,6 +514,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -690,6 +739,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -858,6 +920,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -969,6 +1044,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -1003,7 +1091,15 @@ Resources:
       CodeUri: ../../backend
       Handler: dist/src/lambda/peerMatchingApiHandler.handler
       Role: !GetAtt PeerMatchingApiRole.Arn
-      Description: Unified peer connect, learning opportunities, tutors, matching, collaborations, and notifications APIs
+      Description: Unified peer connect, learning opportunities, tutors, matching, collaborations, chat, tutor onboarding, and notifications APIs
+      Environment:
+        Variables:
+          AI_PROVIDER: !FindInMap [EnvConfigMap, !Ref AppEnv, AiProvider]
+          GEMINI_SECRET_ARN: !Ref GeminiSecretArn
+          GEMINI_MODEL: !Ref GeminiModel
+          TUTOR_PASSING_SCORE: !Sub '${TutorPassingScore}'
+          TUTOR_REVIEW_SCORE: !Sub '${TutorReviewScore}'
+          TUTOR_RETAKE_COOLDOWN_MINUTES: !Sub '${TutorRetakeCooldownMinutes}'
       Events:
         LearningOpportunitiesRoot:
           Type: HttpApi
@@ -1070,6 +1166,30 @@ Resources:
           Properties:
             ApiId: !Ref EduDrishtiHttpApi
             Path: /api/v1/matching/{proxy+}
+            Method: ANY
+        ChatRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/chat
+            Method: ANY
+        ChatProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/chat/{proxy+}
+            Method: ANY
+        TutorOnboardingRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutor-onboarding
+            Method: ANY
+        TutorOnboardingProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutor-onboarding/{proxy+}
             Method: ANY
 
   # ===========================================================================
@@ -1230,6 +1350,19 @@ Resources:
                     - secretsmanager:GetSecretValue
                   Resource:
                     - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
           - !Ref AWS::NoValue
         - !If
           - HasKmsKeyArn

@@ -11,6 +11,7 @@ import {
   IdCard,
   Loader2,
   MapPin,
+  MessageSquare,
   ShieldAlert,
   Sparkles,
   Users,
@@ -214,6 +215,22 @@ export function StudentDashboardPage() {
       path: '/student/tutoring',
       icon: GraduationCap,
       tone: 'bg-[var(--color-secondary-container)] text-[var(--color-on-secondary-container)]',
+    },
+    {
+      title: 'AI Study Assistant',
+      description: 'Get instant concept breakdowns, problem-solving steps & revision help.',
+      count: '24/7 AI Tutor',
+      path: '/student/chatbot',
+      icon: MessageSquare,
+      tone: 'bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)]',
+    },
+    {
+      title: 'Become a Tutor',
+      description: 'Apply, complete your subject assessment & mentor fellow students.',
+      count: '4-step onboarding',
+      path: '/student/become-tutor',
+      icon: GraduationCap,
+      tone: 'bg-[var(--color-accent-soft)] text-[var(--color-on-tertiary-container)]',
     },
   ];
 

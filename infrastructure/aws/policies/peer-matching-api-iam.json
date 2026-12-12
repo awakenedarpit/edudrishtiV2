@@ -23,6 +23,16 @@
       ]
     },
     {
+      "Sid": "ReadScopedGeminiSecretOptional",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue"
+      ],
+      "Resource": [
+        "arn:aws:secretsmanager:us-east-1:<AWS_ACCOUNT_ID>:secret:edudrishti/<APP_ENV>/gemini-api-key-<SECRET_ID>"
+      ]
+    },
+    {
       "Sid": "DecryptWithScopedKmsKeyOptional",
       "Effect": "Allow",
       "Action": [

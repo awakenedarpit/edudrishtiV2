@@ -121,6 +121,40 @@
           "notes": "Existing private S3 documents vault bucket name from DocumentsBucketName parameter (edudrishti-dev-documents-267191325747-us-east-1-an in dev; 5 prefixes: pyqs/*, study-resources/*, notes-pool/*, group-attachments/*, collaborations/*)."
         }
       },
+      "PeerMatchingApiFunction": {
+        "AI_PROVIDER": {
+          "required": false,
+          "default": "mock",
+          "allowedValues": ["mock", "gemini"],
+          "notes": "Mapped to 'mock' in development and 'gemini' placeholder in staging/production via EnvConfigMap (never embed API keys in SAM)."
+        },
+        "GEMINI_SECRET_ARN": {
+          "required": false,
+          "sensitive": false,
+          "default": "",
+          "notes": "Optional AWS Secrets Manager secret ARN holding the Gemini API key for PeerMatchingApiFunction."
+        },
+        "GEMINI_MODEL": {
+          "required": false,
+          "default": "gemini-3.5-flash-lite",
+          "notes": "Gemini model identifier used by PeerMatchingApiFunction when AI_PROVIDER=gemini."
+        },
+        "TUTOR_PASSING_SCORE": {
+          "required": false,
+          "default": "80",
+          "notes": "Non-secret score threshold for automatic tutor onboarding approval."
+        },
+        "TUTOR_REVIEW_SCORE": {
+          "required": false,
+          "default": "60",
+          "notes": "Non-secret score threshold for manual admin review during tutor onboarding."
+        },
+        "TUTOR_RETAKE_COOLDOWN_MINUTES": {
+          "required": false,
+          "default": "30",
+          "notes": "Cooldown duration in minutes before a tutor onboarding assessment can be retaken."
+        }
+      },
       "NotificationProcessorFunction": {
         "SES_SENDER_EMAIL": {
           "required": false,
@@ -234,7 +268,11 @@
         { "method": "ANY", "path": "/api/v1/notifications/{proxy+}" },
         { "method": "ANY", "path": "/api/v1/tutors" },
         { "method": "ANY", "path": "/api/v1/tutors/{proxy+}" },
-        { "method": "ANY", "path": "/api/v1/matching/{proxy+}" }
+        { "method": "ANY", "path": "/api/v1/matching/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/chat" },
+        { "method": "ANY", "path": "/api/v1/chat/{proxy+}" },
+        { "method": "ANY", "path": "/api/v1/tutor-onboarding" },
+        { "method": "ANY", "path": "/api/v1/tutor-onboarding/{proxy+}" }
       ]
     },
     {

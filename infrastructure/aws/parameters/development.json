@@ -74,5 +74,25 @@
   {
     "ParameterKey": "NotificationsEventMode",
     "ParameterValue": "local"
+  },
+  {
+    "ParameterKey": "GeminiSecretArn",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "GeminiModel",
+    "ParameterValue": "gemini-3.5-flash-lite"
+  },
+  {
+    "ParameterKey": "TutorPassingScore",
+    "ParameterValue": "80"
+  },
+  {
+    "ParameterKey": "TutorReviewScore",
+    "ParameterValue": "60"
+  },
+  {
+    "ParameterKey": "TutorRetakeCooldownMinutes",
+    "ParameterValue": "30"
   }
 ]

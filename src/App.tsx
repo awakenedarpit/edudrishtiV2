@@ -12,6 +12,7 @@ import { AdminResourcesPage } from './pages/admin/AdminResourcesPage';
 import { AdminSemestersPage } from './pages/admin/AdminSemestersPage';
 import { AdminStudentsPage } from './pages/admin/AdminStudentsPage';
 import { AdminSubjectsPage } from './pages/admin/AdminSubjectsPage';
+import { AdminTutorReviewPage } from './pages/admin/AdminTutorReviewPage';
 import { AdminLoginPage } from './pages/auth/AdminLoginPage';
 import {
   AccountDeactivatedScreen,
@@ -26,9 +27,11 @@ import { ProfilePage } from './pages/ProfilePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { StudyGroupDetailPage } from './pages/StudyGroupDetailPage';
 import { StudyGroupsPage } from './pages/StudyGroupsPage';
+import { BecomeTutorPage } from './pages/student/BecomeTutorPage';
 import { PyqsVaultPage } from './pages/student/PyqsVaultPage';
 import { NotesPoolPage } from './pages/student/NotesPoolPage';
 import { PeerConnectPage } from './pages/student/PeerConnectPage';
+import { StudentChatbotPage } from './pages/student/StudentChatbotPage';
 import { StudentDashboardPage } from './pages/student/StudentDashboardPage';
 import { StudyResourcesPage } from './pages/student/StudyResourcesPage';
 import { SubjectDiscoveryPage } from './pages/student/SubjectDiscoveryPage';
@@ -241,6 +244,8 @@ function AppRoutes() {
         <Route path="/student/groups/:groupId" element={<StudyGroupDetailPage />} />
         <Route path="/student/peer-connect" element={<PeerConnectPage />} />
         <Route path="/student/tutoring" element={<PeerTutoringPage />} />
+        <Route path="/student/chatbot" element={<StudentChatbotPage />} />
+        <Route path="/student/become-tutor" element={<BecomeTutorPage />} />
         <Route path="/student/notifications" element={<NotificationsPage />} />
         <Route path="/student/profile" element={<ProfilePage />} />
         <Route path="/student/settings" element={<SettingsPage />} />
@@ -261,6 +266,7 @@ function AppRoutes() {
         <Route path="/admin/branches" element={<AdminBranchesPage />} />
         <Route path="/admin/semesters" element={<AdminSemestersPage />} />
         <Route path="/admin/subjects" element={<AdminSubjectsPage />} />
+        <Route path="/admin/tutor-applications" element={<AdminTutorReviewPage />} />
         <Route path="/admin/notifications" element={<NotificationsPage />} />
         <Route path="/admin/account" element={<AdminAccountPage />} />
         <Route path="/admin/settings" element={<SettingsPage />} />

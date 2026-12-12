@@ -74,12 +74,19 @@ export function validate(schemas: ValidationSchemas): RequestHandler {
     if (schemas.body) {
       const result = schemas.body.safeParse(req.body ?? {});
       if (!result.success) {
+        const issues = formatZodIssues(result.error);
+        const firstIssue = issues[0];
+        const message = firstIssue?.message
+          ? firstIssue.path
+            ? `${firstIssue.path}: ${firstIssue.message}`
+            : firstIssue.message
+          : 'Invalid request body.';
         sendError(
           res,
           400,
           'VALIDATION_ERROR',
-          'Invalid request body.',
-          formatZodIssues(result.error)
+          message,
+          issues
         );
         return;
       }

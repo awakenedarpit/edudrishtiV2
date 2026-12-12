@@ -64,6 +64,9 @@ export type DatabasePoolMode = z.infer<typeof databasePoolModeSchema>;
 const notificationsEventModeSchema = z.enum(['local', 'eventbridge']);
 export type NotificationsEventMode = z.infer<typeof notificationsEventModeSchema>;
 
+const aiProviderSchema = z.enum(['gemini', 'openai', 'mock']);
+export type AiProvider = z.infer<typeof aiProviderSchema>;
+
 function isLocalDatabaseUrl(connectionString: string): boolean {
   if (!connectionString) return false;
   try {
@@ -105,6 +108,19 @@ const rawEnvSchema = z.object({
   ALLOWED_ORIGINS: z.string().trim().optional(),
   ALLOWED_ORIGIN: z.string().trim().optional(),
   LOCAL_JWT_SECRET: z.string().trim().default(''),
+  AI_PROVIDER: aiProviderSchema.default('mock'),
+  GEMINI_API_KEY: z.string().trim().default(''),
+  GEMINI_SECRET_ARN: z.string().trim().default(''),
+  GEMINI_MODEL: z.string().trim().min(1).default('gemini-3.5-flash-lite'),
+  GEMINI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(15000),
+  OPENAI_API_KEY: z.string().trim().default(''),
+  OPENAI_MODEL: z.string().trim().min(1).default('gpt-4o-mini'),
+  TUTOR_PASSING_SCORE: z.coerce.number().min(1).max(100).default(80),
+  TUTOR_REVIEW_SCORE: z.coerce.number().min(1).max(100).default(60),
+  TUTOR_MAX_RETAKE_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(3),
+  TUTOR_RETAKE_COOLDOWN_MINUTES: z.coerce.number().int().min(0).max(10080).default(30),
+  CHAT_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(10000).default(30),
+  CHAT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(3600000).default(60000),
 });
 
 const parsed = rawEnvSchema.safeParse({
@@ -149,6 +165,26 @@ const parsed = rawEnvSchema.safeParse({
   ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
   ALLOWED_ORIGIN: process.env.ALLOWED_ORIGIN,
   LOCAL_JWT_SECRET: process.env.LOCAL_JWT_SECRET ?? '',
+  AI_PROVIDER:
+    process.env.AI_PROVIDER?.trim().toLowerCase() ||
+    (process.env.GEMINI_API_KEY?.trim() || process.env.GEMINI_SECRET_ARN?.trim()
+      ? 'gemini'
+      : process.env.OPENAI_API_KEY?.trim()
+        ? 'openai'
+        : undefined),
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? '',
+  GEMINI_SECRET_ARN: process.env.GEMINI_SECRET_ARN ?? '',
+  GEMINI_MODEL: process.env.GEMINI_MODEL?.trim() || undefined,
+  GEMINI_TIMEOUT_MS: process.env.GEMINI_TIMEOUT_MS?.trim() || undefined,
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? '',
+  OPENAI_MODEL: process.env.OPENAI_MODEL?.trim() || undefined,
+  TUTOR_PASSING_SCORE: process.env.TUTOR_PASSING_SCORE?.trim() || undefined,
+  TUTOR_REVIEW_SCORE: process.env.TUTOR_REVIEW_SCORE?.trim() || undefined,
+  TUTOR_MAX_RETAKE_ATTEMPTS: process.env.TUTOR_MAX_RETAKE_ATTEMPTS?.trim() || undefined,
+  TUTOR_RETAKE_COOLDOWN_MINUTES:
+    process.env.TUTOR_RETAKE_COOLDOWN_MINUTES?.trim() || undefined,
+  CHAT_RATE_LIMIT_MAX: process.env.CHAT_RATE_LIMIT_MAX?.trim() || undefined,
+  CHAT_RATE_LIMIT_WINDOW_MS: process.env.CHAT_RATE_LIMIT_WINDOW_MS?.trim() || undefined,
 });
 
 if (!parsed.success) {
@@ -227,6 +263,19 @@ export interface EnvConfig {
   FRONTEND_ORIGIN: string;
   ALLOWED_ORIGINS: string[];
   LOCAL_JWT_SECRET: string;
+  AI_PROVIDER: AiProvider;
+  GEMINI_API_KEY: string;
+  GEMINI_SECRET_ARN: string;
+  GEMINI_MODEL: string;
+  GEMINI_TIMEOUT_MS: number;
+  OPENAI_API_KEY: string;
+  OPENAI_MODEL: string;
+  TUTOR_PASSING_SCORE: number;
+  TUTOR_REVIEW_SCORE: number;
+  TUTOR_MAX_RETAKE_ATTEMPTS: number;
+  TUTOR_RETAKE_COOLDOWN_MINUTES: number;
+  CHAT_RATE_LIMIT_MAX: number;
+  CHAT_RATE_LIMIT_WINDOW_MS: number;
   IS_PRODUCTION: boolean;
 }
 
@@ -258,6 +307,19 @@ export const env: EnvConfig = {
   FRONTEND_ORIGIN: raw.FRONTEND_ORIGIN,
   ALLOWED_ORIGINS: parsedAllowedOrigins,
   LOCAL_JWT_SECRET: resolvedLocalJwtSecret,
+  AI_PROVIDER: raw.AI_PROVIDER,
+  GEMINI_API_KEY: raw.GEMINI_API_KEY,
+  GEMINI_SECRET_ARN: raw.GEMINI_SECRET_ARN,
+  GEMINI_MODEL: raw.GEMINI_MODEL,
+  GEMINI_TIMEOUT_MS: raw.GEMINI_TIMEOUT_MS,
+  OPENAI_API_KEY: raw.OPENAI_API_KEY,
+  OPENAI_MODEL: raw.OPENAI_MODEL,
+  TUTOR_PASSING_SCORE: raw.TUTOR_PASSING_SCORE,
+  TUTOR_REVIEW_SCORE: raw.TUTOR_REVIEW_SCORE,
+  TUTOR_MAX_RETAKE_ATTEMPTS: raw.TUTOR_MAX_RETAKE_ATTEMPTS,
+  TUTOR_RETAKE_COOLDOWN_MINUTES: raw.TUTOR_RETAKE_COOLDOWN_MINUTES,
+  CHAT_RATE_LIMIT_MAX: raw.CHAT_RATE_LIMIT_MAX,
+  CHAT_RATE_LIMIT_WINDOW_MS: raw.CHAT_RATE_LIMIT_WINDOW_MS,
   IS_PRODUCTION: raw.NODE_ENV === 'production',
 };
 
@@ -289,4 +351,17 @@ export const {
   FRONTEND_ORIGIN,
   ALLOWED_ORIGINS,
   LOCAL_JWT_SECRET,
+  AI_PROVIDER,
+  GEMINI_API_KEY,
+  GEMINI_SECRET_ARN,
+  GEMINI_MODEL,
+  GEMINI_TIMEOUT_MS,
+  OPENAI_API_KEY,
+  OPENAI_MODEL,
+  TUTOR_PASSING_SCORE,
+  TUTOR_REVIEW_SCORE,
+  TUTOR_MAX_RETAKE_ATTEMPTS,
+  TUTOR_RETAKE_COOLDOWN_MINUTES,
+  CHAT_RATE_LIMIT_MAX,
+  CHAT_RATE_LIMIT_WINDOW_MS,
 } = env;

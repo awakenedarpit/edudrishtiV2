@@ -84,6 +84,31 @@ Parameters:
       - 'true'
       - 'false'
 
+  TutorPassingScore:
+    Type: Number
+    Default: 80
+    MinValue: 0
+    MaxValue: 100
+
+  TutorReviewScore:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 100
+
+  TutorRetakeCooldownMinutes:
+    Type: Number
+    Default: 30
+    MinValue: 0
+
+  GeminiSecretArn:
+    Type: String
+    Default: ''
+
+  GeminiModel:
+    Type: String
+    Default: 'gemini-3.5-flash-lite'
+
 Mappings:
   EnvConfigMap:
     development:
@@ -92,21 +117,25 @@ Mappings:
       ThrottlingBurstLimit: 50
       ThrottlingRateLimit: 25
       DbPoolMax: '2'
+      AiProvider: mock
     staging:
       NodeEnv: production
       LogRetentionDays: 30
       ThrottlingBurstLimit: 100
       ThrottlingRateLimit: 50
       DbPoolMax: '2'
+      AiProvider: gemini
     production:
       NodeEnv: production
       LogRetentionDays: 90
       ThrottlingBurstLimit: 200
       ThrottlingRateLimit: 100
       DbPoolMax: '2'
+      AiProvider: gemini
 
 Conditions:
   HasDatabaseSecretArn: !Not [!Equals [!Ref DatabaseSecretArn, '']]
+  HasGeminiSecretArn: !Not [!Equals [!Ref GeminiSecretArn, '']]
   HasKmsKeyArn: !Not [!Equals [!Ref KmsKeyArn, '']]
 
 Globals:
@@ -235,6 +264,19 @@ Resources:
                     - secretsmanager:GetSecretValue
                   Resource:
                     - !Ref DatabaseSecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
           - !Ref AWS::NoValue
         - !If
           - HasKmsKeyArn
@@ -434,6 +476,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -587,6 +642,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -683,6 +751,19 @@ Resources:
                     - !Ref DatabaseSecretArn
           - !Ref AWS::NoValue
         - !If
+          - HasGeminiSecretArn
+          - PolicyName: GeminiSecretAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadScopedGeminiSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource:
+                    - !Ref GeminiSecretArn
+          - !Ref AWS::NoValue
+        - !If
           - HasKmsKeyArn
           - PolicyName: KmsDecryptAccess
             PolicyDocument:
@@ -704,6 +785,14 @@ Resources:
       CodeUri: ../../../backend
       Handler: dist/src/lambda/peerMatchingApiHandler.handler
       Role: !GetAtt PeerMatchingApiRole.Arn
+      Environment:
+        Variables:
+          AI_PROVIDER: !FindInMap [EnvConfigMap, !Ref AppEnv, AiProvider]
+          GEMINI_SECRET_ARN: !Ref GeminiSecretArn
+          GEMINI_MODEL: !Ref GeminiModel
+          TUTOR_PASSING_SCORE: !Sub '${TutorPassingScore}'
+          TUTOR_REVIEW_SCORE: !Sub '${TutorReviewScore}'
+          TUTOR_RETAKE_COOLDOWN_MINUTES: !Sub '${TutorRetakeCooldownMinutes}'
       Events:
         LearningOpportunitiesRoot:
           Type: HttpApi
@@ -770,6 +859,30 @@ Resources:
           Properties:
             ApiId: !Ref EduDrishtiHttpApi
             Path: /api/v1/matching/{proxy+}
+            Method: ANY
+        ChatRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/chat
+            Method: ANY
+        ChatProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/chat/{proxy+}
+            Method: ANY
+        TutorOnboardingRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutor-onboarding
+            Method: ANY
+        TutorOnboardingProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref EduDrishtiHttpApi
+            Path: /api/v1/tutor-onboarding/{proxy+}
             Method: ANY
 
 Outputs:

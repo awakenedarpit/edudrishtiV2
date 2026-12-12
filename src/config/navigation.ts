@@ -98,6 +98,18 @@ export const STUDENT_NAVIGATION: NavigationItem[] = [
     badgeKey: 'tutoring',
   },
   {
+    id: 'student-chatbot',
+    label: 'AI Study Assistant',
+    path: '/student/chatbot',
+    icon: 'MessageSquare',
+  },
+  {
+    id: 'student-become-tutor',
+    label: 'Become a Tutor',
+    path: '/student/become-tutor',
+    icon: 'GraduationCap',
+  },
+  {
     id: 'student-notifications',
     label: 'Notifications',
     path: '/student/notifications',
@@ -177,6 +189,12 @@ export const ADMIN_NAVIGATION: NavigationItem[] = [
     path: '/admin/subjects',
     icon: 'Layers',
     requiredPermission: 'manage_academics',
+  },
+  {
+    id: 'admin-tutor-applications',
+    label: 'Tutor Applications',
+    path: '/admin/tutor-applications',
+    icon: 'GraduationCap',
   },
   {
     id: 'admin-notifications',
